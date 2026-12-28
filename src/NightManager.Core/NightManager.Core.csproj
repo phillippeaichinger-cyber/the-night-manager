@@ -12,5 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="NightManager.Core.Tests" />
+    <InternalsVisibleTo Include="NightManager.Bench" />
   </ItemGroup>
 </Project>

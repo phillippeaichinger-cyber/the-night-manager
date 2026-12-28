@@ -1,3 +1,4 @@
+using NightManager.Core.Analysis.DualBand;
 using NightManager.Core.Analysis;
 using NightManager.Core.Commands;
 using NightManager.Core.Contracts;
@@ -70,6 +71,7 @@ namespace NightManager.Plugin.Runtime {
         private HttpApiTransport transport;
         private SyncEngine sync;
         private FrameGrader grader;
+        private DualBandGrader dualBandGrader = new();
         private NightWatch watch;
         private SessionTracker sessions;
         private CommandProcessor commands;
@@ -206,17 +208,28 @@ namespace NightManager.Plugin.Runtime {
                 credential = null;
                 CurrentCredential();
 
-                grader = new FrameGrader(GradingThresholds.For(Settings.GradingSensitivity));
+                grader = new FrameGrader(GradingThresholds.For(Settings.GradingSensitivity)) {
+                    Limits = Settings.GradingLimits, SanityRules = Settings.GradingSanityRules, LostStarRejects = Settings.GradingLostStar
+                };
+                dualBandGrader = new DualBandGrader(GradingThresholds.For(Settings.GradingSensitivity));
                 watch = new NightWatch(WatchOptions(Settings));
                 sessions = new SessionTracker(Path.Combine(dataDirectory, "session.json"));
+                sessions.UseAlignments(start => { lock (polarLog) return polarLog.For(start); });
                 sessions.Ended += OnSessionEnded;
+                sessions.GradesFor = SchedulerGradesFor;
                 watch.SessionId = sessions.CurrentSessionId;
 
                 transport = new HttpApiTransport(new Uri(Installation.ServiceUrl), $"NightManager-NINA/{PluginVersion} (NINA {CoreUtil.Version})");
                 var outbox = new DurableOutbox(Path.Combine(dataDirectory, "outbox"));
+                // The hub's own copy of each record while the server has the hub on for this observatory (dual-send):
+                // tracked apart from what goes to /v2/ingest, which is untouched (NightManagerService.Hub.cs).
+                hubRecords = outbox.AddDestination("hub", HubWanted);
                 sync = new SyncEngine(outbox, transport, CurrentCredential, BuildClientInfo, new SyncOptions(), log: NinaLog.Instance);
+                // "Send data" off means nothing is kept for later either (see SyncEngine.Accepting).
+                sync.Accepting = () => Settings.Enabled;
                 sync.StatusChanged += (_, _) => StatusChanged?.Invoke(this, EventArgs.Empty);
                 sync.CommandsReceived += OnCommandsReceived;
+                sync.Answered += OnServerAnswered;
 
                 commands = new CommandProcessor(
                     new NinaCommandExecutor(sequence, guider, telescope, dome, camera, ClassicRoot),
@@ -225,22 +238,35 @@ namespace NightManager.Plugin.Runtime {
                     log: NinaLog.Instance,
                     controlsMount: () => Setup?.ControlsMount ?? true);
                 commands.SnapshotRequested += (_, _) => PushSnapshot();
+                // Commands that were running when NINA stopped last time: answered as interrupted, outcome unknown.
+                EnqueueAll(commands.TakeInterrupted());
+                StartPlanFeatures();
                 planLoader = new SequencePlanLoader(sequence, profiles);
                 trees = new SequenceTreeService(sequence, profiles);
-                // Hands-on control: dev channel only until it's released.
-                if (NightManager.Core.Settings.InstallationSettings.IsDevChannel) commands.EquipmentControl = HandleEquipmentCommand;
+                StartSequenceProgress();
+                // Hands-on control (each command still needs its tick in the options).
+                commands.EquipmentControl = HandleEquipmentCommand;
+                // "Move rejected subs": its own tick in the options, off by default.
+                commands.FileSorting = HandleSortRejects;
                 collector.Control = ControlNow;
                 commands.PhoneControl = (command, token) =>
                     command.Type == CommandTypes.ImportHistory ? ImportHistoryAsync()
+                    : command.Type == CommandTypes.RestartNina ? Task.FromResult(RelayRestartRequest())
                     : command.Type == CommandTypes.CheckReadiness ? Task.FromResult(CheckReadinessNow())
                     : command.Type == CommandTypes.AdviseExposure ? Task.FromResult(SendExposureAdvice())
                     : command.Type == CommandTypes.AdviseFocus ? Task.FromResult(SendFocusAdvice())
                     : command.Type == CommandTypes.SetFilterBandwidths ? Task.FromResult(SetFilterBandwidths(command))
+                    : command.Type == CommandTypes.SetGradingLimits ? Task.FromResult(SetGradingLimits(command))
+                    : command.Type == CommandTypes.SetReadoutModes ? Task.FromResult(SetReadoutModes(command))
+                    : command.Type == CommandTypes.BestSubFull ? Task.FromResult(SendBestSubFull(command))
+                    : command.Type == CommandTypes.ZoomTiles ? SendZoomTiles(command)
+                    : command.Type == CommandTypes.OpticsChanged ? Task.FromResult(OpticsChanged("app"))
                     : CommandTypes.Sync.Contains(command.Type) ? HandleSyncthingCommand(command, token)
                     : CommandTypes.Plans.Contains(command.Type) ? Task.FromResult(HandlePlanCommand(command))
                     : Task.FromResult(Phone.Handle(command));
 
                 Subscribe();
+                StartRecorder();
                 StartScheduler();
                 profiles.ProfileChanged += OnProfileChanged;
                 lifetime = new CancellationTokenSource();
@@ -283,9 +309,13 @@ namespace NightManager.Plugin.Runtime {
                 StopCalibrationWatcher();
                 Unsubscribe();
                 StopSyncthing();
+                StopHub();
                 StopLive();
                 StopLocalLink();
                 StopCameras();
+                StopHeartbeat();
+                serverOkAt = null;
+                StopRecorder();
                 scheduler?.Stop();
                 pairing?.Cancel();
                 loop = syncLoop;
@@ -338,6 +368,10 @@ namespace NightManager.Plugin.Runtime {
 
             lock (analysisGate) {
                 grader.SetThresholds(GradingThresholds.For(normalized.GradingSensitivity));
+                grader.Limits = normalized.GradingLimits;
+                grader.SanityRules = normalized.GradingSanityRules;
+                grader.LostStarRejects = normalized.GradingLostStar;
+                dualBandGrader.SetThresholds(GradingThresholds.For(normalized.GradingSensitivity));
                 watch.SetOptions(WatchOptions(normalized));
             }
 
@@ -381,6 +415,9 @@ namespace NightManager.Plugin.Runtime {
                 await StopAsync();
                 Start();
                 StatusChanged?.Invoke(this, EventArgs.Empty);
+                // A sequence loaded under the old profile keeps that profile's dusk and dawn (30 Nov 2026).
+                await Task.Delay(TimeSpan.FromSeconds(5));
+                CheckNightTimes("profile changed");
             } catch (Exception ex) {
                 NinaLog.Instance.Error("Could not switch rig after a profile change", ex);
             }
@@ -494,7 +531,9 @@ namespace NightManager.Plugin.Runtime {
                     InstallationId = Installation.InstallationId,
                     SuggestedName = SuggestedObservatoryName(),
                     PluginVersion = PluginVersion,
-                    NinaVersion = CoreUtil.Version
+                    NinaVersion = CoreUtil.Version,
+                    RigIds = new[] { RigId }.Concat(registry?.All().Select(r => r.RigId) ?? []).Distinct(StringComparer.OrdinalIgnoreCase).Take(16).ToList(),
+                    MachineName = Environment.MachineName
                 };
                 var result = await new PairingClient(transport).PairAsync(request, progress, token);
 
@@ -538,6 +577,8 @@ namespace NightManager.Plugin.Runtime {
                 credentialCheckedAt = DateTimeOffset.UtcNow;
             }
 
+            ForgetSupportId();
+            ForgetAlertReach();
             sync.CredentialsChanged();
             StatusChanged?.Invoke(this, EventArgs.Empty);
         }
@@ -566,6 +607,43 @@ namespace NightManager.Plugin.Runtime {
         public void SendUserNotification(string title, string message, string severity) {
             Enqueue(Event(EventKinds.UserNotification, severity, string.IsNullOrWhiteSpace(title) ? "Message from your sequence" : title, message));
             sync?.Wake();
+        }
+
+        /// <summary>How long a sequence message waits to hear that it reached the server before the sequence moves on.</summary>
+        private static readonly TimeSpan PhoneMessageWait = TimeSpan.FromSeconds(15);
+
+        public async Task<SendOutcome> SendToPhoneAsync(string kind, string severity, string title, string message, IReadOnlyDictionary<string, object> data, CancellationToken token) {
+            // The ways a message silently never arrived before: say them in NINA instead.
+            if (!Settings.Enabled || sync is null) {
+                return SendOutcome.Refused("The Night Manager is switched off for this NINA profile (Options → Plugins → The Night Manager), so nothing reaches the phone.");
+            }
+            if (!IsPaired) {
+                return SendOutcome.Refused("This NINA isn't paired with The Night Manager app yet. Pair it under Options → Plugins → The Night Manager.");
+            }
+            var status = sync.Status;
+            if (status.State == NightManager.Core.Sync.SyncState.Unauthorized) {
+                return SendOutcome.Refused("This observatory is no longer linked to the app. Pair it again under Options → Plugins → The Night Manager.");
+            }
+
+            var item = Event(kind, severity, string.IsNullOrWhiteSpace(title) ? "Message from your sequence" : title, message,
+                data is null ? null : new Dictionary<string, object>(data));
+            // Offline already: queued (it survives a NINA restart) and sent when the internet is back; no point waiting.
+            var waiting = status.State is NightManager.Core.Sync.SyncState.Online or NightManager.Core.Sync.SyncState.Connecting ? sync.Watch(item.Id) : null;
+            Enqueue(item);
+            sync.Wake();
+            if (waiting is null) {
+                return SendOutcome.Waiting(status.LastError is { Length: > 0 } error ? $"no connection to the server right now ({error})" : "no connection to the server right now");
+            }
+            try {
+                if (await Task.WhenAny(waiting, Task.Delay(PhoneMessageWait, token)) == waiting) {
+                    var fate = await waiting;
+                    return fate.Delivered ? SendOutcome.Sent : SendOutcome.Refused(fate.Problem ?? "The server didn't take it.");
+                }
+            } finally {
+                sync.Unwatch(item.Id);
+            }
+            token.ThrowIfCancellationRequested();
+            return SendOutcome.Waiting("the server hasn't answered yet");
         }
 
         /// <summary>
@@ -630,6 +708,9 @@ namespace NightManager.Plugin.Runtime {
             void Add(string name, Action attach, Action detach, Func<bool> ready = null) => list.Add(new Hook(name, ready ?? (() => true), attach, detach));
 
             Add("camera consumer", () => camera.RegisterConsumer(collector), () => camera.RemoveConsumer(collector));
+            // Three Point Polar Alignment's own measurement, whoever started it (NightManagerService.Fleet.cs).
+            Add("polar measurements", () => messageBroker.Subscribe(PolarErrorTopic, polarMeasurements ??= new PolarMeasurementListener(this)),
+                () => { if (polarMeasurements is not null) messageBroker.Unsubscribe(PolarErrorTopic, polarMeasurements); });
             Add("mount consumer", () => telescope.RegisterConsumer(collector), () => telescope.RemoveConsumer(collector));
             Add("guider consumer", () => guider.RegisterConsumer(collector), () => guider.RemoveConsumer(collector));
             Add("focuser consumer", () => focuser.RegisterConsumer(collector), () => focuser.RemoveConsumer(collector));
@@ -795,6 +876,7 @@ namespace NightManager.Plugin.Runtime {
             }
             ResetFocusSurface();
             var filter = snap.FilterWheel?.CurrentFilter;
+            triggerTracker.OnAutofocusStarted(now, filter);
             Enqueue(Event(EventKinds.AutofocusStarted, Severity.Info, "Autofocusing",
                 string.IsNullOrEmpty(filter) ? "Tap to watch the focus curve." : $"With {filter}. Tap to watch the focus curve.",
                 new Dictionary<string, object> { ["notify"] = Settings.NotifyAutofocus, ["filter"] = filter, ["position"] = snap.Focuser?.Position }));
@@ -808,6 +890,7 @@ namespace NightManager.Plugin.Runtime {
                 resolved = watch.ObserveAutofocus(DateTimeOffset.UtcNow);
                 // New focus position: the old HFR baseline no longer describes the optics.
                 grader.ResetBaselines();
+                dualBandGrader.ResetBaselines();
             }
 
             EnqueueAll(resolved);
@@ -859,6 +942,8 @@ namespace NightManager.Plugin.Runtime {
             }
 
             sessions?.Count(NightManager.Core.Sessions.NightTime.AutofocusRuns);
+            triggerTracker.OnAutofocusFinished(DateTimeOffset.UtcNow, run, failed: run.Status == AutofocusStatus.Failed);
+            triggerTracker.SetAutofocusTemperature(lastSnapshot?.Focuser?.Temperature);
             Enqueue(Event(EventKinds.AutofocusFinished, Severity.Info, "Autofocus finished", string.Join(" · ", message),
                 new Dictionary<string, object> {
                     ["notify"] = Settings.NotifyAutofocus,
@@ -893,6 +978,8 @@ namespace NightManager.Plugin.Runtime {
             SequenceStartedForControl();
             Enqueue(Event(EventKinds.SequenceStarted, Severity.Info, "Sequence started", sequenceState.Title));
             PushSnapshot();
+            // Off NINA's start: the check reads the whole tree on the UI thread.
+            _ = Task.Run(() => CheckNightTimes("sequence started"));
             return Task.CompletedTask;
         }
 
@@ -918,12 +1005,14 @@ namespace NightManager.Plugin.Runtime {
         private Task OnBeforeMeridianFlip(object sender, BeforeMeridianFlipEventArgs e) {
             Enqueue(Event(EventKinds.MeridianFlipStarted, Severity.Info, "Meridian flip started", null));
             flipping = true;
+            triggerTracker.OnFlipStarted(DateTimeOffset.UtcNow);
             sessions?.Count(NightManager.Core.Sessions.NightTime.Flips);
             return Task.CompletedTask;
         }
 
         private Task OnAfterMeridianFlip(object sender, AfterMeridianFlipEventArgs e) {
             flipping = false;
+            triggerTracker.OnFlipFinished(DateTimeOffset.UtcNow, e.Success);
             Enqueue(Event(EventKinds.MeridianFlipFinished, e.Success ? Severity.Info : Severity.Critical,
                 e.Success ? "Meridian flip completed" : "Meridian flip FAILED",
                 e.Success ? null : "Check the mount: the flip did not complete successfully.",
@@ -932,6 +1021,7 @@ namespace NightManager.Plugin.Runtime {
         }
 
         private Task OnSlewed(object sender, MountSlewedEventArgs e) {
+            BreakDrift();
             var to = e.To?.Transform(Epoch.J2000);
             Enqueue(Event(EventKinds.MountSlewed, Severity.Info, "Mount slewed", null,
                 to is null ? null : new Dictionary<string, object> { ["ra"] = Math.Round(to.RA, 5), ["dec"] = Math.Round(to.Dec, 4) }));
@@ -957,13 +1047,45 @@ namespace NightManager.Plugin.Runtime {
         private void OnGuideStep(object sender, NINA.Core.Interfaces.IGuideStep step) {
             try {
                 collector.GuideSteps.AddStep(step.RADistanceRaw, step.DECDistanceRaw, DateTimeOffset.UtcNow);
+                RecordDrift(step.DECDistanceRaw, step.DECDuration);
                 AddLiveGuideStep(step.RADistanceRaw, step.DECDistanceRaw, step.RADuration, step.DECDuration);
+                RecordGuideStep(step.RADistanceRaw, step.DECDistanceRaw);
             } catch (Exception ex) {
                 NinaLog.Instance.Debug($"Guide step ignored: {ex.Message}");
             }
         }
 
+        /// <summary>Quiet guiding stretches for polar alignment (docs/NIGHT-ANALYSIS.md): a few numbers per 4–10 minutes.</summary>
+        private readonly NightManager.Core.Analysis.DecDriftRecorder driftRecorder = new();
+
+        private void RecordDrift(double decPixels, double decPulseMs) {
+            var now = DateTimeOffset.UtcNow;
+            NightManager.Core.Analysis.DriftSegment segment;
+            lock (driftRecorder) {
+                segment = flipping || collector.DriftContextNow() is not { } context
+                    ? driftRecorder.Break(now)
+                    : driftRecorder.AddStep(now, decPixels, decPulseMs, context);
+            }
+            KeepDrift(segment);
+        }
+
+        private void BreakDrift() {
+            NightManager.Core.Analysis.DriftSegment segment;
+            lock (driftRecorder) {
+                segment = driftRecorder.Break(DateTimeOffset.UtcNow);
+            }
+            KeepDrift(segment);
+        }
+
+        private void KeepDrift(NightManager.Core.Analysis.DriftSegment segment) {
+            if (segment is not null) {
+                sessions?.AddDriftSegment(segment, collector.MountLatitude, collector.MountGuideRateDec, driftRecorder.RateAssumed,
+                    collector.WeatherPressure, collector.WeatherTemperature, collector.MountElevation);
+            }
+        }
+
         private Task OnGuidingStopped(object sender, EventArgs e) {
+            BreakDrift();
             collector.GuideSteps.Reset();
             collector.Guiding = false;
             Enqueue(Event(EventKinds.GuidingStopped, Severity.Info, "Guiding stopped", null));
@@ -971,8 +1093,18 @@ namespace NightManager.Plugin.Runtime {
         }
 
         private Task OnAfterDither(object sender, EventArgs e) {
+            BreakDrift();
+            // PHD2 reports the dither's start and end on its event stream (the RMS pauses exactly). Other guiders only
+            // tell us afterwards: leave out the settle time before this.
+            if (lastSnapshot?.Guider?.Name?.Contains("PHD", StringComparison.OrdinalIgnoreCase) != true) {
+                var now = DateTimeOffset.UtcNow;
+                var settle = Math.Clamp((profiles.ActiveProfile?.GuiderSettings?.SettleTime ?? 10) + 5, 5, 60);
+                collector.GuideSteps.Settled(now, now - TimeSpan.FromSeconds(settle));
+                nightLog?.Dithered(now - TimeSpan.FromSeconds(settle), now);
+            }
             Enqueue(Event(EventKinds.Dithered, Severity.Info, "Dithered", null));
             sessions?.Count(NightManager.Core.Sessions.NightTime.Dithers);
+            triggerTracker.OnDither(DateTimeOffset.UtcNow);
             return Task.CompletedTask;
         }
 
@@ -1007,6 +1139,10 @@ namespace NightManager.Plugin.Runtime {
             MarkSaveActivity();
             StartOpticsAnalysis(e);
             StartNoiseMeasurement(e);
+            StartStarShape(e);
+            StartTargetSignal(e);
+            StartHistogram(e);
+            StartDualBand(e);
             return Task.CompletedTask;
         }
 
@@ -1041,9 +1177,26 @@ namespace NightManager.Plugin.Runtime {
             var metrics = FrameMapper.ToMetrics(e, now);
             GradeAnalysis analysis;
             IReadOnlyList<EventItem> incidents;
+            // A colour camera's sub through a dual-band filter: measured per channel while NINA saved (waits a little).
+            var dualBandMeasured = TakeDualBand(e);
+            DualBandReport dualBand = null;
+
+            // The frame's own star measurement (shape, and its field's reference stars): the lasting reference grades on it.
+            var shape = TakeStarShape(e, metrics);
+            if (shape?.Field is { } fieldFlux) {
+                metrics = metrics with { FieldFlux = fieldFlux.Flux, FieldKey = shape.FieldKey };
+            }
+            metrics = WithAbsoluteInputs(metrics, shape, e, now);
 
             lock (analysisGate) {
+                grader.Reference ??= Lasting();
                 analysis = grader.Grade(metrics);
+                if (dualBandMeasured is { } measured) {
+                    // The frame's grade is then the worse of the trusted channels' grades and the frame-wide checks
+                    // (guiding, sky background), which hold for every channel.
+                    (dualBand, var overall) = dualBandGrader.Grade(metrics, measured.Measurement, analysis.Grade, measured.Scale, analysis.FrameWide);
+                    analysis = analysis with { Grade = overall };
+                }
                 incidents = watch.ObserveFrame(metrics, analysis);
             }
 
@@ -1051,6 +1204,12 @@ namespace NightManager.Plugin.Runtime {
             CountSavedBytes(e.PathToImage);
             if (FrameGrader.IsLight(metrics.ImageType)) {
                 Interlocked.Increment(ref lightFramesThisSequence);
+                triggerTracker.OnLightFrame(now, metrics.Filter, metrics.Hfr);
+                // Imaging again: an autofocus whose finish never arrived is over (AutofocusTracker.EndByLightFrame).
+                if (collector.Focusing.EndByLightFrame(metrics.Timestamp.AddSeconds(-(metrics.ExposureSeconds ?? 0)), now) is { } ended) {
+                    NinaLog.Instance.Info("Autofocus ended by a light sub: its finish never arrived");
+                    FinishAutofocus(ended);
+                }
             }
             var fileName = Settings.SendFileNames
                 ? FrameMapper.FileName(e.PathToImage)
@@ -1085,15 +1244,60 @@ namespace NightManager.Plugin.Runtime {
             }
             if (FrameGrader.IsLight(metrics.ImageType)) {
                 RememberForLocalLink(frameId, e.Image);
+                // The newest sub for cloud zoom (after the local link, whose frozen copy is shared when it made one).
+                RememberForZoom(frameId, e.Image);
+                // The night's best so far, full size, on this PC's disk only (sent when a phone asks).
+                KeepBestSubFull(e.Image, metrics, analysis.Grade, frameId, now);
             }
             var optics = TakeOptics(e);
-            RecordSub(e, metrics, analysis.Grade.Verdict);
+            var (bgNoise, readNoise) = RecordSub(e, metrics, analysis.Grade.Verdict, shape?.Shape);
+            RecordFrame(metrics, analysis.Grade.Verdict, frameId);
             if (sendFrame) {
-                var item = FrameMapper.ToItem(frameId, e, metrics, analysis.Grade, sessions.CurrentSessionId, fileName, thumbnail) with { Optics = optics };
+                var item = WithStarShape(FrameMapper.ToItem(frameId, e, metrics, analysis.Grade, sessions.CurrentSessionId, fileName, thumbnail) with { Optics = optics, DualBand = dualBand }, shape);
+                // SNR outlook inputs (light frames only): the target's J2000 position, the sub's noise, its setting's read noise, star flux.
+                var (raHours, dec) = FrameTargetCoordinates(e, metrics);
+                item = FrameSnrInputs.With(item, raHours, dec, bgNoise, readNoise, item.StarFlux);
+                // The readout mode by name (read noise differs between a camera's modes), light frames only.
+                if (FrameGrader.IsLight(item.ImageType) && e.MetaData?.Camera?.ReadoutModeName is { Length: > 0 } mode) {
+                    item = item with { ReadoutMode = mode.Trim()[..Math.Min(mode.Trim().Length, 40)] };
+                }
+                // The field's reference stars' brightness, for transparency in the sub's value.
+                item = FrameSnrInputs.WithFieldFlux(item, shape?.Field);
+                // Stars with a clipped core, counted in the same pass: the usual reason not to expose longer.
+                item = FrameSnrInputs.WithSaturation(item, shape?.Shape);
+                // §10.1: the target's signal (x16u on a flattened 2×2 bin), measured while NINA saved.
+                item = WithTargetSignal(item, e);
+                // Its brightness histogram, with the clipped and saturated shares (docs/HISTOGRAM.md).
+                item = item with { Hist = TakeHistogram(e) };
                 sync.Enqueue(item, thumbnail is null ? default : thumbnail.Bytes);
             }
             EnqueueAll(incidents);
             PushSnapshot();
+            if (FrameGrader.IsLight(metrics.ImageType)) {
+                SaveReferences();
+            }
+        }
+
+        /// <summary>
+        /// The sequence target's J2000 RA (hours) and Dec (degrees) for a frame: the target NINA wrote into the image's
+        /// metadata (DSO container, Target Scheduler's container), else the running target the sequence tracking knows
+        /// (container or Target Scheduler) when it's the same target. Nulls when unknown.
+        /// </summary>
+        private (double? RaHours, double? Dec) FrameTargetCoordinates(ImageSavedEventArgs e, FrameMetrics metrics) {
+            try {
+                var target = e.MetaData?.Target;
+                if (!string.IsNullOrWhiteSpace(target?.Name) && target.Coordinates?.Transform(Epoch.J2000) is { } j2000 && !(j2000.RA == 0 && j2000.Dec == 0)) {
+                    return (j2000.RA, j2000.Dec);
+                }
+            } catch (Exception ex) {
+                NinaLog.Instance.Debug($"Frame target coordinates not read: {ex.Message}");
+            }
+            var state = sequenceState;
+            if (state?.TargetRightAscension is double ra && state.TargetDeclination is double dec && !string.IsNullOrWhiteSpace(state.TargetName)
+                && (metrics.Target is null || string.Equals(metrics.Target, state.TargetName, StringComparison.OrdinalIgnoreCase))) {
+                return (ra, dec);
+            }
+            return (null, null);
         }
 
         private EncodedThumbnail MakeThumbnail(ImageSavedEventArgs e, string imageType) {
@@ -1122,9 +1326,12 @@ namespace NightManager.Plugin.Runtime {
             if (Settings.WriteCullList) {
                 WriteCullList(ended);
             }
+            // The night's own file list, for "Move rejected subs" pressed later on the phone. Nothing is moved here.
+            KeepNightManifest(ended);
             // The night's over: the sub-length advice, once (one small write).
             SendExposureAdvice();
             SendFocusAdvice();
+            SequenceProgressNightEnded();
         }
 
         private void WriteCullList(SessionEnded ended) {
@@ -1162,9 +1369,10 @@ namespace NightManager.Plugin.Runtime {
             }
 
             try {
+                var now = DateTimeOffset.UtcNow;
+                TickHeartbeat(now);
                 AttachPendingHooks();
                 ResolveSetup();
-                var now = DateTimeOffset.UtcNow;
                 RefreshSequenceState();
 
                 if (now - nightComputedAt >= NightRefresh) {
@@ -1182,7 +1390,18 @@ namespace NightManager.Plugin.Runtime {
                 TickReadiness(now);
                 TickNightTime(now);
                 TickCalibrationScan(now);
-                if (collector.Focusing.Tick(now, autofocusInSequence) is { } gaveUp) {
+                TickSequenceFiles(now);
+                TickSequenceProgress(now);
+                TickPart("gentle controls", TickGentleControls);
+                TickRecorder(now);
+                // Each on its own: one failing part never skips the others (or the snapshot below).
+                TickPart("night log", () => TickNightLog(now));
+                // "Still in the sequence" only while a sequence actually runs: a run cut off by a stop keeps its mark.
+                TickPart("guiding settings", TickGuidingSettings);
+                TickPart("horizon", TickHorizon);
+                TickPart("PHD2", TickPhd2);
+                if (collector.Focusing.Tick(now, autofocusInSequence && SequenceRunningNow()) is { } gaveUp) {
+                    triggerTracker.OnAutofocusFinished(now, gaveUp, failed: true);
                     Enqueue(Event(EventKinds.AutofocusFinished, Severity.Warning, "Autofocus didn't report a result",
                         $"No result {Math.Round((now - gaveUp.StartedAt).TotalMinutes)} min after it started.",
                         new Dictionary<string, object> { ["failed"] = true }));
@@ -1193,6 +1412,15 @@ namespace NightManager.Plugin.Runtime {
                 NinaLog.Instance.Error("Tick failed", ex);
             } finally {
                 Volatile.Write(ref ticking, 0);
+            }
+        }
+
+        /// <summary>One part of the tick, its failure logged quietly so the rest of the tick still runs.</summary>
+        private static void TickPart(string what, Action part) {
+            try {
+                part();
+            } catch (Exception ex) {
+                NinaLog.Instance.Debug($"Tick ({what}) failed: {ex.Message}");
             }
         }
 
@@ -1238,7 +1466,9 @@ namespace NightManager.Plugin.Runtime {
                     if (soon < nextSchedulerRefresh) {
                         nextSchedulerRefresh = soon;
                     }
-                });
+                },
+                // The collector's last reading (refreshed every few seconds), not a call into NINA from the plan's thread.
+                () => sequenceState.Running);
             scheduler.Start();
             nextSchedulerRefresh = TargetSchedulerBridge.IsInstalled ? DateTimeOffset.UtcNow.AddSeconds(20) : DateTimeOffset.MaxValue;
         }
@@ -1317,15 +1547,25 @@ namespace NightManager.Plugin.Runtime {
                 return;
             }
 
-            var snapshot = collector.Build(sequenceState, nightState, sessions?.Summary, scheduler?.Current) with {
-                Phone = Phone.State,
+            var snapshot = collector.Build(WithStartInfo(sequenceState), nightState, sessions?.Summary, scheduler?.Current) with {
+                Phone = WithGentleControls(Phone.State),
                 Syncthing = syncthing?.State,
                 Storage = storageState,
                 Cameras = CameraSummaries(),
                 Readiness = readiness,
             };
+            if (snapshot.Camera is { } cam && (Settings.BroadbandReadoutMode is not null || Settings.NarrowbandReadoutMode is not null)) {
+                snapshot = snapshot with { Camera = cam with { BroadbandReadoutMode = Settings.BroadbandReadoutMode, NarrowbandReadoutMode = Settings.NarrowbandReadoutMode } };
+            }
+            if (!Settings.GradingLimits.IsEmpty) {
+                snapshot = snapshot with { GradingLimits = Settings.GradingLimits.ToArgs() };
+            }
+            // Without Power box ports in the owner's plan, only the ports that are on travel (they can still be cut).
+            snapshot = snapshot with { Switches = NightManager.Core.Plans.PlanGate.Ports(snapshot.Switches, planFeatures) };
             snapshot = snapshot with { Activity = CurrentActivity(snapshot.Camera) };
+            snapshot = snapshot with { Triggers = TriggersFor(snapshot) };
             lastSnapshot = snapshot;
+            RecordSnapshot(snapshot);
             sync.UpdateSnapshot(snapshot, NightManager.Core.Live.SnapshotSignature.Compute(snapshot));
             IReadOnlyList<EventItem> incidents;
 
@@ -1371,7 +1611,7 @@ namespace NightManager.Plugin.Runtime {
                 }
                 var title = classicRunning
                     ? (classicRoot as SequenceRootContainer)?.SequenceTitle ?? "Classic sequence"
-                    : Path.GetFileNameWithoutExtension(SafeSavePath());
+                    : SequenceTitle(SafeSavePath());
                 var waiting = running ? SequenceReader.Waiting(items, DateTimeOffset.UtcNow) : null;
                 IReadOnlyList<SequenceTarget> targets = null;
                 if (ready) {
@@ -1391,8 +1631,18 @@ namespace NightManager.Plugin.Runtime {
                     }
                 }
 
+                bool? loaded = null;
+                if (ready && !classicRunning) {
+                    try {
+                        loaded = advancedRunning || sequence.GetAllTargetsInAdvancedSequence()?.Any() == true || trees?.HasInstructions() == true;
+                    } catch (Exception ex) {
+                        NinaLog.Instance.Debug($"Loaded sequence unknown: {ex.Message}");
+                    }
+                }
+
                 sequenceState = new SequenceState {
                     Running = running,
+                    Loaded = loaded,
                     Title = string.IsNullOrWhiteSpace(title) ? null : title,
                     TargetName = string.IsNullOrWhiteSpace(targetName) ? null : targetName,
                     TargetRightAscension = ra,
@@ -1496,8 +1746,8 @@ namespace NightManager.Plugin.Runtime {
             try {
                 // Each instance only acts on commands for its own rig (or unaddressed, observatory-wide ones).
                 var mine = received.Where(c => c.RigId is null || string.Equals(c.RigId, RigId, StringComparison.OrdinalIgnoreCase)).ToList();
-                var results = await commands.ProcessAsync(mine, lifetime.Token);
-                EnqueueAll(results);
+                // Each answer goes into the on-disk outbox as soon as it exists (see ProcessAsync), not after the batch.
+                await commands.ProcessAsync(mine, lifetime.Token, Enqueue);
                 sync.Wake();
             } catch (OperationCanceledException) {
             } catch (Exception ex) {
@@ -1519,7 +1769,8 @@ namespace NightManager.Plugin.Runtime {
                 .Where(c => Setup?.ControlsMount != false || !CommandProcessor.MountLevel.Contains(c))
                 .Distinct()
                 .ToList(),
-            Capabilities = Settings.Enabled ? ["live"] : null,
+            // "hub": this build can dual-send to the hub when the server switches it on (dev channel only for now).
+            Capabilities = !Settings.Enabled ? null : NightManager.Core.Live.HubSwitch.ChannelAllowsHub ? ["live", "nightBlocks", "hub"] : ["live", "nightBlocks"],
             DataOff = Settings.DataOff(),
             Equipment = BuildEquipment(),
             LocalLink = LocalLinkInfo(),
@@ -1539,13 +1790,17 @@ namespace NightManager.Plugin.Runtime {
         private static bool IsAutofocusItem(string name) =>
             !string.IsNullOrEmpty(name) && (name.Contains("autofocus", StringComparison.OrdinalIgnoreCase) || name.Contains("auto focus", StringComparison.OrdinalIgnoreCase));
 
+        /// <summary>
+        /// Every event. Title and message are clipped to what the server stores (300 / 2000 characters): a longer one
+        /// used to be skipped there, so a long "Notify my phone" message never arrived.
+        /// </summary>
         private EventItem Event(string kind, string severity, string title, string message, IReadOnlyDictionary<string, object> data = null) => new() {
             Id = SyncEngine.NewId(),
             Timestamp = DateTimeOffset.UtcNow,
             Kind = kind,
             Severity = severity,
-            Title = title,
-            Message = message,
+            Title = EventText.Clip(title, EventText.MaxTitle),
+            Message = EventText.Clip(message, EventText.MaxMessage),
             SessionId = sessions?.CurrentSessionId,
             Data = data
         };
@@ -1557,6 +1812,7 @@ namespace NightManager.Plugin.Runtime {
                 NinaLog.Instance.Error("Could not queue item", ex);
             }
             if (item is EventItem e) {
+                RecordEvent(e);
                 try {
                     NoticeKitError(e);
                 } catch (Exception ex) {

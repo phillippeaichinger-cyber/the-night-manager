@@ -40,6 +40,11 @@ public static class EquipmentActions {
         new("flat.brightness", CommandTypes.Equipment, false),
         new("flat.cover", CommandTypes.Equipment, false),
         new("switch.set", CommandTypes.Equipment, true),
+        // One port off, a wait, back on (Power.SwitchCycle): refused mid-exposure unless the phone says "anyway".
+        new("switch.cycle", CommandTypes.Equipment, true),
+        // NINA's custom horizon, drawn on the phone (args a0…: 360 altitudes in tenths): not mid-sequence, as the
+        // sequence's "above horizon" conditions would change under it.
+        new("horizon.set", CommandTypes.Equipment, false),
         // Mount (moves the telescope)
         new("mount.unpark", CommandTypes.Move, false, NeedsMount: true),
         new("mount.park", CommandTypes.Move, false, NeedsMount: true),
@@ -59,6 +64,13 @@ public static class EquipmentActions {
         new("polar.resume", CommandTypes.Move, true, NeedsMount: true),
         new("polar.stop", CommandTypes.Move, true, NeedsMount: true),
         new("sequence.start", CommandTypes.Move, false),
+        // Every step of the loaded sequence back to not done, loops back to 0 (never while it runs).
+        new("sequence.reset", CommandTypes.Move, false),
+        // NINA's own "skip" on the target that is running: its remaining instructions are skipped and the sequence
+        // carries on with whatever comes after it. Only while a sequence runs.
+        new("sequence.skipTarget", CommandTypes.Move, true),
+        // Looks again at the saved sequences (the list is in the snapshot): harmless at any time.
+        new("sequence.list", CommandTypes.Move, true),
     ];
 
     public static readonly IReadOnlyDictionary<string, Action> ByName = List.ToDictionary(a => a.Name, StringComparer.Ordinal);

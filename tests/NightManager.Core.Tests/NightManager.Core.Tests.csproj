@@ -9,6 +9,10 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/NightManager.Core/NightManager.Core.csproj" />
+    <!-- The replay bench (docs/REPLAY-BENCH.md): its loaders, replay and compare are tested here on made-up frames. -->
+    <ProjectReference Include="../../tools/NightManager.Bench/NightManager.Bench.csproj" />
+    <!-- The hub soak tool (docs/HUB-CLIENT-PLUGIN.md): its local hub launcher and test watcher drive the hub integration tests. -->
+    <ProjectReference Include="../../tools/NightManager.HubSoak/NightManager.HubSoak.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
     <PackageReference Include="NUnit" Version="4.4.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="6.2.0" />

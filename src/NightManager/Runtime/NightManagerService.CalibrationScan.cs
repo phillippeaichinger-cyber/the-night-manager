@@ -9,6 +9,11 @@ namespace NightManager.Plugin.Runtime {
     /// folder) is searched once a day for bias frames, dark flats and short darks, reading only headers, and a few
     /// per camera setting are loaded (with NINA's own reader) and measured. A watcher picks up new ones as they're
     /// saved. Never while imaging; stacked masters are skipped (their noise is averaged down).
+    ///
+    /// Measured from pairs: two frames of the same setting are differenced, so the sensor's fixed pattern cancels and
+    /// only the read noise is left (three frames give three pairs). A setting with a single frame on disk falls back
+    /// to that frame alone, marked as less exact. Settings measured from single frames by older versions are measured
+    /// again from pairs at the first scan after the update (the list of files already seen starts afresh once).
     /// </summary>
     public sealed partial class NightManagerService {
         private const int CalibrationFilesPerScan = 4000;
@@ -21,7 +26,12 @@ namespace NightManager.Plugin.Runtime {
         private readonly ConcurrentDictionary<string, DateTimeOffset> calibrationArrivals = new(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> calibrationSeen;
 
-        private string CalibrationSeenPath => Path.Combine(dataDirectory, "calibration-seen.txt");
+        /// <summary>
+        /// Files already looked at. "-2": the list from before read noise was measured from pairs is left behind, so
+        /// the next scan reads the library's headers once more and pairs the frames it used to measure one by one.
+        /// </summary>
+        private string CalibrationSeenPath => Path.Combine(dataDirectory, "calibration-seen-2.txt");
+        private string OldCalibrationSeenPath => Path.Combine(dataDirectory, "calibration-seen.txt");
 
         private IReadOnlyList<string> CalibrationFolders() {
             var folders = new List<string>();
@@ -79,31 +89,56 @@ namespace NightManager.Plugin.Runtime {
                 (bySetting.TryGetValue(header.SettingKey, out var list) ? list : bySetting[header.SettingKey] = []).Add((path, header));
             }
 
-            var measured = 0;
+            int measured = 0, alone = 0;
             foreach (var (setting, frames) in bySetting) {
-                int known;
-                lock (exposureGate) known = History().ReadNoise.TryGetValue(setting, out var values) ? values.Count : 0;
-                foreach (var (path, header) in frames.Take(Math.Max(0, FramesPerSetting - known))) {
+                int pairsKnown, singlesKnown;
+                lock (exposureGate) {
+                    pairsKnown = History().ReadNoisePairCount(setting);
+                    // An older version's single-frame figures don't count: the frame is measured again.
+                    singlesKnown = !History().ReadNoiseOlder.Contains(setting) && History().ReadNoise.TryGetValue(setting, out var values) ? values.Count : 0;
+                }
+                if (pairsKnown >= FramesPerSetting) continue;
+                // The newest frame and the next ones that can be differenced with it (same camera, type, size, temperature).
+                var chosen = ReadNoisePairer.Choose(frames, f => f.Header, FramesPerSetting);
+                var pairer = new ReadNoisePairer();
+                var pairs = new List<double>();
+                double? single = null;
+                foreach (var (path, header) in chosen) {
                     try {
                         var image = await imageDataFactory.CreateFromFile(path, 16, header.Bayered, NINA.Core.Enum.RawConverterEnum.FREEIMAGE).ConfigureAwait(false);
                         var props = image.Properties;
-                        if (BackgroundNoise.Measure(image.Data.FlatArray, props.Width, props.Height, header.Bayered) is { } noise) {
-                            lock (exposureGate) History().AddReadNoise(setting, noise.Noise);
-                            measured++;
+                        var pixels = image.Data.FlatArray;
+                        if (BackgroundNoise.Sample(pixels, props.Width, props.Height) is { } patches) {
+                            // The size as loaded, in case the header had none.
+                            pairs.AddRange(pairer.Add(header with { Width = props.Width, Height = props.Height }, patches));
+                        }
+                        // One frame alone: only needed when nothing pairs with it.
+                        if (chosen.Count == 1 || single is null && pairs.Count == 0) {
+                            single = BackgroundNoise.Measure(pixels, props.Width, props.Height, header.Bayered)?.Noise;
                         }
                     } catch (Exception ex) {
                         NinaLog.Instance.Debug($"Calibration frame not read ({Path.GetFileName(path)}): {ex.Message}");
+                    }
+                }
+                lock (exposureGate) {
+                    foreach (var noise in pairs) History().AddReadNoisePair(setting, noise);
+                    measured += pairs.Count;
+                    // No pair to be had (one frame on disk, or the others unreadable) and none known: the frame alone.
+                    if (pairs.Count == 0 && pairsKnown == 0 && singlesKnown < FramesPerSetting && single is double noiseAlone) {
+                        History().AddReadNoise(setting, noiseAlone);
+                        alone++;
                     }
                 }
             }
             lock (exposureGate) SaveExposureHistory();
             try {
                 File.WriteAllLines(CalibrationSeenPath, calibrationSeen.TakeLast(20000));
+                File.Delete(OldCalibrationSeenPath);
             } catch (Exception) {
                 // Only saves a re-read next time.
             }
-            if (measured > 0) {
-                NinaLog.Instance.Info($"Read noise measured from {measured} calibration frame{(measured == 1 ? "" : "s")} on disk ({bySetting.Count} camera setting{(bySetting.Count == 1 ? "" : "s")}).");
+            if (measured > 0 || alone > 0) {
+                NinaLog.Instance.Info($"Read noise measured from calibration frames on disk: {measured} pair{(measured == 1 ? "" : "s")}, {alone} single frame{(alone == 1 ? "" : "s")} ({bySetting.Count} camera setting{(bySetting.Count == 1 ? "" : "s")}).");
             }
         }
 

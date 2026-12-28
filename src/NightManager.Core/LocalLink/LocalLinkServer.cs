@@ -19,6 +19,11 @@ public interface ILocalLinkSource {
     /// <summary>A native-resolution crop (≤ 1024 px) of a recent sub, centred on fractions 0–1 of the frame.</summary>
     byte[]? Crop(string frameId, double x, double y);
     /// <summary>
+    /// The night's full-size best sub (2048 px JPEG the plugin keeps on disk) and its frame id; the newest night when
+    /// <paramref name="night"/> is null. Null when there is none (another night, older than 14 days, an old plugin).
+    /// </summary>
+    (string FrameId, byte[] Jpeg)? BestSubFull(string? night) => null;
+    /// <summary>
     /// A hands-on command straight from a phone on this network (field mode: no internet needed). Only reached with
     /// the control key, which the server gives to members who may control the observatory. Same checks as from the
     /// server (the owner's ticks in NINA, a running sequence…).
@@ -32,7 +37,7 @@ public interface ILocalLinkSource {
 /// are on the same Wi-Fi as this PC. Every request is signed with the link key the observatory's members get through
 /// the server; the address rules keep it off VPNs. Built on plain sockets so NINA needs no admin rights to listen.
 /// </summary>
-public sealed class LocalLinkServer : IDisposable {
+public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
     public const int DefaultPort = 47950;
     /// <summary>How far a request's time may be from this PC's clock (seconds).</summary>
     public const int ClockSkewSeconds = 120;
@@ -87,6 +92,12 @@ public sealed class LocalLinkServer : IDisposable {
             _ = Task.Run(() => AcceptLoop(listener));
         }
         if (listeners.Count > 0) log?.Info($"Local link listening on {string.Join(", ", list)} port {Port}.");
+    }
+
+    /// <summary>As a live destination: the update goes to every phone streaming locally, full or not.</summary>
+    async Task<bool> Live.ILiveSink.SendAsync(System.Text.Json.Nodes.JsonObject update, bool full, CancellationToken token) {
+        await PublishAsync(update.ToJsonString()).ConfigureAwait(false);
+        return true;
     }
 
     /// <summary>Sends a live update (the same JSON as the live lane) to every phone streaming locally.</summary>
@@ -164,6 +175,16 @@ public sealed class LocalLinkServer : IDisposable {
                     && double.TryParse(query.GetValueOrDefault("y"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var y)
                     ? source.Crop(frame, x, y) : null;
                 await (crop is null ? Respond(ssl, 404, "text/plain", "No such sub"u8.ToArray()) : Respond(ssl, 200, "image/jpeg", crop)).ConfigureAwait(false);
+                return false;
+            case ("GET", "/v1/best"):
+                // The full-size best sub, straight to a phone on this network: no server, no upload.
+                var night = query.GetValueOrDefault("night");
+                var full = night is null || Analysis.BestSubRule.IsNightKey(night) ? source.BestSubFull(night) : null;
+                if (full is { } best) {
+                    await Respond(ssl, 200, "image/jpeg", best.Jpeg, ("X-NM-Frame", best.FrameId)).ConfigureAwait(false);
+                } else {
+                    await Respond(ssl, 404, "text/plain", "No full-size best sub of that night on this PC"u8.ToArray()).ConfigureAwait(false);
+                }
                 return false;
             case ("GET", "/v1/live") when request.Headers.TryGetValue("sec-websocket-key", out var wsKey):
                 if (liveClients.Count >= MaxLiveClients) {

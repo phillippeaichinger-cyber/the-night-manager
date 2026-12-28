@@ -50,6 +50,14 @@ public sealed record SessionData {
     public Dictionary<string, double> Time { get; init; } = [];
     /// <summary>Autofocus runs, flips and dithers.</summary>
     public Dictionary<string, int> Counts { get; init; } = [];
+    /// <summary>Guiding stretches for polar alignment (at most <see cref="SessionTracker.MaxDriftSegments"/>).</summary>
+    public List<DriftSegment> Drift { get; init; } = [];
+    public double? DriftLatitude { get; set; }
+    public double? DriftGuideRate { get; set; }
+    public bool DriftRateAssumed { get; set; }
+    public double? DriftPressure { get; set; }
+    public double? DriftTemperature { get; set; }
+    public double? DriftElevation { get; set; }
 }
 
 public sealed record SessionEnded(SessionItem Item, IReadOnlyList<SessionFrame> Frames);
@@ -78,6 +86,9 @@ public sealed class SessionTracker {
     /// <summary>Raised (outside the lock) when a session ends, with every frame for the cull list.</summary>
     public event EventHandler<SessionEnded>? Ended;
 
+    /// <summary>Target Scheduler's grades between a session's start and end, or null (not installed, nothing graded, switched off).</summary>
+    public Func<DateTimeOffset, DateTimeOffset, Scheduler.SchedulerGrades?>? GradesFor { get; set; }
+
     public string? CurrentSessionId {
         get {
             lock (gate) {
@@ -93,14 +104,16 @@ public sealed class SessionTracker {
                     return null;
                 }
 
+                // Lights only: flats and darks are counted apart, and usable time is what was kept.
                 var lights = current.Frames.Where(f => FrameGrader.IsLight(f.ImageType)).ToList();
                 return new SessionSummary {
                     Id = current.Id,
                     StartedAt = current.StartedAt,
-                    Frames = current.Frames.Count,
-                    Accepted = lights.Count(f => f.Verdict is Verdicts.Accept or Verdicts.Marginal),
+                    Frames = lights.Count,
+                    Accepted = lights.Count(Kept),
                     Rejected = lights.Count(f => f.Verdict == Verdicts.Reject),
-                    IntegrationSeconds = lights.Sum(f => f.ExposureSeconds),
+                    IntegrationSeconds = lights.Where(Kept).Sum(f => f.ExposureSeconds),
+                    Calibration = CalibrationCounts(current.Frames),
                     Last = lights.Count == 0 ? null : lights[^1] is var last ? new LastFrame {
                         At = last.Timestamp, Filter = last.Filter, ExposureSeconds = last.ExposureSeconds,
                         Hfr = last.Hfr, Score = last.Score, Verdict = last.Verdict,
@@ -232,6 +245,15 @@ public sealed class SessionTracker {
     private SessionEnded EndLocked(DateTimeOffset now, string reason) {
         var data = current!;
         var item = BuildItem(data, SessionPhases.Ended, now, now, reason);
+        // Target Scheduler's verdicts for the night's subs go out with the ended session (docs/LABELS.md). Whatever
+        // goes wrong reading them, the session still ends.
+        if (GradesFor is { } grades && data.Frames.Any(f => FrameGrader.IsLight(f.ImageType))) {
+            try {
+                item = item with { SchedulerGrades = grades(data.StartedAt, now) };
+            } catch (Exception) {
+                // No grades this time.
+            }
+        }
         sequenceCarriesOver = data.SequenceRunning;
         current = null;
         Save();
@@ -249,8 +271,40 @@ public sealed class SessionTracker {
         Totals = ComputeTotals(data.Frames) with {
             Time = data.Time.Count == 0 ? null : data.Time.ToDictionary(t => t.Key, t => Math.Round(t.Value)),
             Counts = data.Counts.Count == 0 ? null : new Dictionary<string, int>(data.Counts),
+            PolarAligned = alignments?.Invoke(data.StartedAt) is { Count: > 0 } aligned ? aligned : null,
+            PolarDrift = data.Drift.Count == 0 ? null : new PolarDriftData {
+                Latitude = data.DriftLatitude, GuideRate = data.DriftGuideRate, RateAssumed = data.DriftRateAssumed, Segments = data.Drift.ToList(),
+                Pressure = data.DriftPressure, Temperature = data.DriftTemperature, Elevation = data.DriftElevation,
+            },
         }
     };
+
+    /// <summary>About 12 hours of 10-minute stretches (~6 KB in the session's totals).</summary>
+    public const int MaxDriftSegments = 72;
+
+    private Func<DateTimeOffset, IReadOnlyList<PolarAlignmentRun>>? alignments;
+
+    /// <summary>
+    /// Where the night's polar alignment runs come from (<see cref="PolarAlignmentLog.For"/>): asked each time the
+    /// session's totals are built, so a run from before the session began (dusk) is carried too.
+    /// </summary>
+    public void UseAlignments(Func<DateTimeOffset, IReadOnlyList<PolarAlignmentRun>> source) => alignments = source;
+
+    /// <summary>A finished guiding stretch (kept in memory; saved with the next frame or update).</summary>
+    /// <param name="pressure">Site pressure (hPa) and <paramref name="temperature"/> (°C) from a weather device, <paramref name="elevation"/> (m) of the site: for the refraction term.</param>
+    public void AddDriftSegment(DriftSegment segment, double? latitude, double? guideRate, bool rateAssumed, double? pressure = null, double? temperature = null, double? elevation = null) {
+        lock (gate) {
+            if (current is null || current.Drift.Count >= MaxDriftSegments) return;
+            // The air as it was at the latest stretch that had it (one figure for the night is enough: refraction moves by 1 % per 3 °C).
+            if (pressure is > 500 and < 1100) current.DriftPressure = Math.Round(pressure.Value, 1);
+            if (temperature is > -60 and < 60) current.DriftTemperature = Math.Round(temperature.Value, 1);
+            if (elevation is > -500 and < 6000) current.DriftElevation = Math.Round(elevation.Value);
+            current.Drift.Add(segment);
+            current.DriftLatitude = latitude ?? current.DriftLatitude;
+            if (guideRate is > 0) current.DriftGuideRate = guideRate;
+            current.DriftRateAssumed |= rateAssumed;
+        }
+    }
 
     /// <summary>Adds seconds of darkness to a bucket (kept in memory; saved with the next frame or update).</summary>
     public void AddTime(string bucket, double seconds) {
@@ -268,9 +322,28 @@ public sealed class SessionTracker {
         }
     }
 
+    /// <summary>A light sub that counts: graded good or marginal, or not graded yet; only rejected ones don't.</summary>
+    private static bool Kept(SessionFrame f) => f.Verdict is Verdicts.Accept or Verdicts.Marginal or Verdicts.NotGraded;
+
+    /// <summary>The calibration kind of a frame type as NINA and other software write it, or null for lights and the rest.</summary>
+    public static string? CalibrationKind(string? imageType) => imageType?.ToUpperInvariant().Replace(" ", "").Replace("_", "") switch {
+        "FLAT" or "FLATFIELD" => "flat",
+        "DARK" => "dark",
+        "BIAS" or "OFFSET" or "ZERO" => "bias",
+        "DARKFLAT" or "FLATDARK" => "darkFlat",
+        _ => null,
+    };
+
+    /// <summary>Calibration frames by kind, or null when there are none.</summary>
+    public static IReadOnlyDictionary<string, int>? CalibrationCounts(IEnumerable<SessionFrame> frames) {
+        var counts = frames.Select(f => CalibrationKind(f.ImageType)).OfType<string>()
+            .GroupBy(k => k).ToDictionary(g => g.Key, g => g.Count());
+        return counts.Count == 0 ? null : counts;
+    }
+
     public static SessionTotals ComputeTotals(IReadOnlyCollection<SessionFrame> frames) {
         var lights = frames.Where(f => FrameGrader.IsLight(f.ImageType)).ToList();
-        static bool Usable(SessionFrame f) => f.Verdict is Verdicts.Accept or Verdicts.Marginal or Verdicts.NotGraded;
+        static bool Usable(SessionFrame f) => Kept(f);
 
         var targets = lights
             .GroupBy(f => f.Target ?? "Unknown target", StringComparer.OrdinalIgnoreCase)
@@ -302,7 +375,9 @@ public sealed class SessionTracker {
             BestHfr = lights.Where(f => f.Hfr is > 0).Select(f => f.Hfr).Min(),
             MedianHfr = FrameGrader.Median(lights.Select(f => f.Hfr)),
             MedianGuidingRms = FrameGrader.Median(lights.Select(f => f.GuidingRms)),
-            Targets = targets
+            MedianStars = FrameGrader.Median(lights.Select(f => (double?)f.Stars)),
+            Targets = targets,
+            Calibration = CalibrationCounts(frames)
         };
     }
 

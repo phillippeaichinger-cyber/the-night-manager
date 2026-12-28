@@ -69,6 +69,11 @@ public class LocalLinkServerTests {
         public string HelloJson() => "{\"rigId\":\"R1\"}";
         public (string FrameId, byte[] Jpeg)? LatestPreview() => ("f1", [0xFF, 0xD8, 0xFF]);
         public byte[]? Crop(string frameId, double x, double y) => frameId == "f1" && x is >= 0 and <= 1 ? [1, 2, 3] : null;
+        public List<string?> BestAsked { get; } = [];
+        public (string FrameId, byte[] Jpeg)? BestSubFull(string? night) {
+            BestAsked.Add(night);
+            return night is null or "2026-11-07" ? ("best1", [0xFF, 0xD8, 0xFF, 0xE0]) : null;
+        }
         public List<(string Type, IReadOnlyDictionary<string, string> Args)> Commands { get; } = [];
         public Task<(bool Ok, string Message)> Command(string type, IReadOnlyDictionary<string, string> args) {
             Commands.Add((type, args));
@@ -142,6 +147,27 @@ public class LocalLinkServerTests {
         // The same request again (captured on the network) is refused.
         Assert.That((int)(await phone.SendAsync(Controlled())).StatusCode, Is.EqualTo(403));
         Assert.That(source.Commands, Has.Count.EqualTo(1));
+    }
+
+    [Test]
+    public async Task ServesTheFullSizeBestSubOfANight() {
+        var source = new Source();
+        var (server, fingerprint) = Start(source: source);
+        using var _ = server;
+        using var phone = Phone(fingerprint);
+
+        var best = await phone.SendAsync(Signed(server.Port, "/v1/best?night=2026-11-07"));
+        Assert.That((int)best.StatusCode, Is.EqualTo(200));
+        Assert.That(best.Content.Headers.ContentType?.MediaType, Is.EqualTo("image/jpeg"));
+        Assert.That(best.Headers.GetValues("X-NM-Frame").Single(), Is.EqualTo("best1"));
+        Assert.That((await best.Content.ReadAsByteArrayAsync()).Length, Is.EqualTo(4));
+        Assert.That((await phone.SendAsync(Signed(server.Port, "/v1/best"))).IsSuccessStatusCode, "no night: the newest");
+        Assert.That((int)(await phone.SendAsync(Signed(server.Port, "/v1/best?night=2026-11-01"))).StatusCode, Is.EqualTo(404));
+        // Not a night key (it becomes a file name on the PC): refused before the source is asked.
+        Assert.That((int)(await phone.SendAsync(Signed(server.Port, "/v1/best?night=..%2F..%2Fsecret"))).StatusCode, Is.EqualTo(404));
+        Assert.That(source.BestAsked, Is.EqualTo(new string?[] { "2026-11-07", null, "2026-11-01" }));
+        // Signed like everything else.
+        Assert.That((int)(await phone.SendAsync(Signed(server.Port, "/v1/best", key: LocalLinkIdentity.CreateKey()))).StatusCode, Is.EqualTo(401));
     }
 
     [Test]

@@ -16,16 +16,29 @@ public sealed record LiveSession {
 }
 
 /// <summary>
+/// The server's answer to <c>POST /v2/live/session</c>: the session, or the HTTP status (0 = no answer) and the
+/// Retry-After it sent, so a refusal (429) can be waited out (<see cref="LiveSessionBackoff"/>).
+/// </summary>
+public sealed record LiveSessionAnswer(LiveSession? Session, int StatusCode, TimeSpan? RetryAfter = null) {
+    public bool IsRefused => StatusCode == 429;
+}
+
+/// <summary>
 /// The plugin's end of the live lane (Firebase Realtime Database over its REST and streaming API; there's no
 /// .NET SDK). Holds two streams open: <c>watchers/{obs}</c> (is anyone looking?) and <c>nudge/{obs}/{rig}</c>
 /// (a command is waiting), and writes <c>live/{obs}/{rig}</c> while someone watches. Reconnects with backoff and
 /// renews its token before it expires; the rest of the plugin works the same if the lane is down.
 /// </summary>
-public sealed class LiveLink : IDisposable {
+public sealed class LiveLink : IDisposable, ILiveSink {
     private static readonly TimeSpan TokenLifetime = TimeSpan.FromMinutes(50);
 
+    /// <summary>Firebase sends a keep-alive line about every 30 s: a stream silent for longer has died without closing
+    /// (a VPN or router dropping it), and is opened again. Until then commands waited for the 2-minute safety net.</summary>
+    internal TimeSpan StreamIdleLimit { get; set; } = TimeSpan.FromSeconds(90);
+
     private readonly HttpClient http;
-    private readonly Func<CancellationToken, Task<LiveSession?>> sessionProvider;
+    private readonly Func<CancellationToken, Task<LiveSessionAnswer>> sessionProvider;
+    private readonly LiveSessionBackoff sessionBackoff;
     private readonly INmLog log;
     private readonly TimeProvider time;
     private readonly object gate = new();
@@ -39,8 +52,16 @@ public sealed class LiveLink : IDisposable {
     private bool watchersConnected;
     private bool nudgeConnected;
 
-    public LiveLink(Func<CancellationToken, Task<LiveSession?>> sessionProvider, INmLog? log = null, HttpMessageHandler? handler = null, TimeProvider? time = null) {
+    /// <summary>For a provider that only says "a session" or "none": every "none" counts as a failure (not a refusal).</summary>
+    public LiveLink(Func<CancellationToken, Task<LiveSession?>> sessionProvider, INmLog? log = null, HttpMessageHandler? handler = null, TimeProvider? time = null)
+        : this(async token => await sessionProvider(token).ConfigureAwait(false) is { } session ? new LiveSessionAnswer(session, 200) : new LiveSessionAnswer(null, 0),
+            log, handler, time) {
+    }
+
+    public LiveLink(Func<CancellationToken, Task<LiveSessionAnswer>> sessionProvider, INmLog? log = null, HttpMessageHandler? handler = null, TimeProvider? time = null,
+        LiveSessionBackoff? sessionBackoff = null) {
         this.sessionProvider = sessionProvider;
+        this.sessionBackoff = sessionBackoff ?? new LiveSessionBackoff();
         this.log = log ?? NullLog.Instance;
         this.time = time ?? TimeProvider.System;
         http = handler is null ? new HttpClient { Timeout = Timeout.InfiniteTimeSpan } : new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
@@ -48,6 +69,9 @@ public sealed class LiveLink : IDisposable {
 
     /// <summary>Someone has the app open on this observatory.</summary>
     public event EventHandler<bool>? WatchedChanged;
+
+    /// <summary>A phone started watching (the first, or another one): it gets the recent guide steps.</summary>
+    public event EventHandler? WatcherJoined;
 
     /// <summary>The backend asked this rig to check in now (a command is waiting).</summary>
     public event EventHandler? Nudged;
@@ -74,20 +98,66 @@ public sealed class LiveLink : IDisposable {
     }
 
     /// <summary>Merges these fields into <c>live/{obs}/{rig}</c>. False when the lane is down (nothing is retried).</summary>
-    public async Task<bool> PublishAsync(JsonObject fields, CancellationToken token) {
+    public Task<bool> PublishAsync(JsonObject fields, CancellationToken token) =>
+        ObservatoryId is null || RigId is null ? Task.FromResult(false) : PatchAsync($"live/{ObservatoryId}/{RigId}", fields, token);
+
+    /// <summary>As a live destination: every update is merged the same way (a full one simply carries every section).</summary>
+    Task<bool> ILiveSink.SendAsync(JsonObject update, bool full, CancellationToken token) => PublishAsync(update, token);
+
+    /// <summary>Merges these fields into <c>night/{obs}/{rig}</c> (the night's guide steps in ten-minute blocks; null removes a block).</summary>
+    public Task<bool> PublishNightAsync(JsonObject fields, CancellationToken token) =>
+        ObservatoryId is null || RigId is null ? Task.FromResult(false) : PatchAsync($"night/{ObservatoryId}/{RigId}", fields, token);
+
+    private int nightListRefusedSaid;
+
+    /// <summary>The block keys under <c>night/{obs}/{rig}</c> (a shallow read: keys only), or null when the lane is down.</summary>
+    public async Task<IReadOnlyList<string>?> NightKeysAsync(CancellationToken token) {
         if (ObservatoryId is null || RigId is null) {
-            return false;
+            return null;
         }
+        try {
+            var auth = await EnsureTokenAsync(token).ConfigureAwait(false);
+            if (auth is null || session is null) {
+                return null;
+            }
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            using var response = await http.GetAsync(Url($"night/{ObservatoryId}/{RigId}", auth, "shallow=true"), timeout.Token).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode) {
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) {
+                    // Said once for this lane: without the list no night block is sent, and nothing else shows it.
+                    if (Interlocked.Exchange(ref nightListRefusedSaid, 1) == 0) {
+                        log.Warning($"The night's guiding can't be sent to the cloud: the server refused the list of what it already has (HTTP {(int)response.StatusCode}). "
+                            + "The live view still works; the whole-night guiding chart will only show the last part of the night.");
+                    }
+                    // 401 may be a token gone stale: a new one next time. 403 is the server's rules: a new token changes nothing.
+                    if (response.StatusCode is HttpStatusCode.Unauthorized) {
+                        ExpireToken();
+                    }
+                }
+                return null;
+            }
+            var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            return JsonNode.Parse(body) is JsonObject keys ? keys.Select(k => k.Key).ToList() : [];
+        } catch (OperationCanceledException) when (!token.IsCancellationRequested) {
+            return null;
+        } catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException) {
+            log.Debug($"Night blocks not listed: {ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task<bool> PatchAsync(string path, JsonObject fields, CancellationToken token) {
         try {
             var auth = await EnsureTokenAsync(token).ConfigureAwait(false);
             if (auth is null || session is null) {
                 return false;
             }
-            using var request = new HttpRequestMessage(HttpMethod.Patch, Url($"live/{ObservatoryId}/{RigId}", auth, "print=silent")) {
+            using var request = new HttpRequestMessage(HttpMethod.Patch, Url(path, auth, "print=silent")) {
                 Content = new StringContent(fields.ToJsonString(), Encoding.UTF8, "application/json"),
             };
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
             using var response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) {
                 ExpireToken();
@@ -151,7 +221,16 @@ public sealed class LiveLink : IDisposable {
             if (time.GetUtcNow() >= renewAt) {
                 return; // reconnect with a fresh token
             }
-            var line = await reader.ReadLineAsync(token).ConfigureAwait(false);
+            string? line;
+            using (var idle = CancellationTokenSource.CreateLinkedTokenSource(token)) {
+                idle.CancelAfter(StreamIdleLimit);
+                try {
+                    line = await reader.ReadLineAsync(idle.Token).ConfigureAwait(false);
+                } catch (OperationCanceledException) when (!token.IsCancellationRequested) {
+                    log.Debug($"Live stream {path} silent for {StreamIdleLimit.TotalSeconds:0} s: opening it again");
+                    return;
+                }
+            }
             if (line is null) {
                 return;
             }
@@ -184,9 +263,10 @@ public sealed class LiveLink : IDisposable {
     internal void OnWatchersEvent(string kind, JsonNode? message) {
         var path = message?["path"]?.GetValue<string>() ?? "/";
         var data = message?["data"];
-        bool before, after;
+        bool before, after, joined = false;
         lock (gate) {
             before = watchers.Count > 0;
+            var known = new HashSet<string>(watchers, StringComparer.Ordinal);
             if (path == "/") {
                 if (kind == "put") {
                     watchers.Clear();
@@ -207,9 +287,13 @@ public sealed class LiveLink : IDisposable {
                 }
             }
             after = watchers.Count > 0;
+            joined = watchers.Any(uid => !known.Contains(uid));
         }
         if (before != after) {
             WatchedChanged?.Invoke(this, after);
+        }
+        if (joined) {
+            WatcherJoined?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -280,22 +364,45 @@ public sealed class LiveLink : IDisposable {
             if (session is not null && refreshToken is not null && await RefreshAsync(token).ConfigureAwait(false)) {
                 return idToken;
             }
-            session = await sessionProvider(token).ConfigureAwait(false);
-            if (session is null) {
+            // One session request at a time for every caller, and none while waiting out a refusal or failure.
+            if (!sessionBackoff.MayAsk(time.GetUtcNow())) {
                 return null;
             }
-            var body = JsonSerializer.Serialize(new { token = session.CustomToken, returnSecureToken = true });
-            using var response = await http.PostAsync(
-                $"https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key={Uri.EscapeDataString(session.ApiKey)}",
-                new StringContent(body, Encoding.UTF8, "application/json"), token).ConfigureAwait(false);
-            var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
-            if (!response.IsSuccessStatusCode || json?["idToken"] is null) {
-                log.Warning($"Live lane sign-in failed ({(int)response.StatusCode}).");
-                return null;
+            string? fresh, renewal;
+            try {
+                var answer = await sessionProvider(token).ConfigureAwait(false);
+                session = answer.Session;
+                if (session is null) {
+                    SessionNotGiven(answer);
+                    return null;
+                }
+                var body = JsonSerializer.Serialize(new { token = session.CustomToken, returnSecureToken = true });
+                using var response = await http.PostAsync(
+                    $"https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key={Uri.EscapeDataString(session.ApiKey)}",
+                    new StringContent(body, Encoding.UTF8, "application/json"), token).ConfigureAwait(false);
+                var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(false));
+                fresh = StringField(json, "idToken");
+                renewal = StringField(json, "refreshToken");
+                if (!response.IsSuccessStatusCode || fresh is null) {
+                    // The next try asks for a new session too: wait as after any failure.
+                    sessionBackoff.Failed(time.GetUtcNow());
+                    log.Warning($"Live lane sign-in failed ({(int)response.StatusCode}).");
+                    return null;
+                }
+            } catch (Exception ex) when (ex is not OperationCanceledException) {
+                // The server may already have issued (and counted) a session: whatever failed after the request
+                // (no answer from the sign-in, a page that isn't JSON), the next caller waits like after any failure.
+                // The exception still goes to the caller, as before.
+                sessionBackoff.Failed(time.GetUtcNow());
+                throw;
             }
+            if (sessionBackoff.Refusing) {
+                log.Info("Live lane: the server accepted the session again.");
+            }
+            sessionBackoff.Succeeded();
             lock (gate) {
-                idToken = json["idToken"]!.GetValue<string>();
-                refreshToken = json["refreshToken"]?.GetValue<string>();
+                idToken = fresh;
+                refreshToken = renewal;
                 tokenAt = time.GetUtcNow();
                 return idToken;
             }
@@ -303,6 +410,30 @@ public sealed class LiveLink : IDisposable {
             tokenGate.Release();
         }
     }
+
+    /// <summary>
+    /// No session: wait before asking again. A refusal is logged once, with when the lane tries again; refusals after
+    /// it (until a session arrives) and other failures only in the debug log.
+    /// </summary>
+    private void SessionNotGiven(LiveSessionAnswer answer) {
+        var now = time.GetUtcNow();
+        if (answer.IsRefused) {
+            var first = !sessionBackoff.Refusing;
+            var wait = sessionBackoff.Refused(now, answer.RetryAfter);
+            var message = $"Live lane: the server refused a new session for now (too many requests). Trying again in {Describe(wait)}, at {(now + wait):HH:mm} UTC.";
+            if (first) log.Info(message); else log.Debug(message);
+        } else {
+            var wait = sessionBackoff.Failed(now);
+            log.Debug($"Live lane session not given ({answer.StatusCode}); trying again in {Describe(wait)}.");
+        }
+    }
+
+    /// <summary>A text field of the sign-in answer, or null when it is missing or not text.</summary>
+    private static string? StringField(JsonNode? json, string name) =>
+        json is JsonObject o && o[name] is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
+
+    private static string Describe(TimeSpan wait) =>
+        wait >= TimeSpan.FromMinutes(1) ? $"{Math.Ceiling(wait.TotalMinutes):0} min" : $"{Math.Ceiling(wait.TotalSeconds):0} s";
 
     private async Task<bool> RefreshAsync(CancellationToken token) {
         try {

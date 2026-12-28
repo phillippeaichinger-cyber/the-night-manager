@@ -65,6 +65,51 @@ namespace NightManager.Plugin.Sequencer {
         public override string ToString() => $"Category: {Category}, Item: {nameof(FailuresToPhoneTrigger)}, Notify: {Notify}, Level: {Level}";
     }
 
+    /// <summary>
+    /// "Pause after this sub": put in a sequence (its global triggers, or a target's), it holds the sequence between
+    /// two instructions once Pause was tapped in the app, until Resume. NINA runs triggers between instructions, so
+    /// the exposure in progress finishes and is saved first. Nothing is stopped: the mount tracks, guiding and
+    /// cooling carry on. Without this trigger, Pause only acts at the next Pause point.
+    /// </summary>
+    [Export(typeof(ISequenceTrigger))]
+    [ExportMetadata("Name", "Pause from my phone")]
+    [ExportMetadata("Description", "When you tap Pause in the app, the sequence holds after the instruction in progress (the sub being taken is finished first) until you tap Resume. Tracking, guiding and cooling carry on.")]
+    [ExportMetadata("Category", "The Night Manager")]
+    [ExportMetadata("Icon", "PauseSVG")]
+    [JsonObject(MemberSerialization.OptIn)]
+    public class PauseFromPhoneTrigger : SequenceTrigger {
+        private int maxWaitMinutes;
+
+        [ImportingConstructor]
+        public PauseFromPhoneTrigger() {
+        }
+
+        private PauseFromPhoneTrigger(PauseFromPhoneTrigger source) : this() {
+            CopyMetaData(source);
+            MaxWaitMinutes = source.MaxWaitMinutes;
+        }
+
+        /// <summary>Carry on by itself after this long (0: hold until resumed).</summary>
+        [JsonProperty] public int MaxWaitMinutes { get => maxWaitMinutes; set { maxWaitMinutes = Math.Clamp(value, 0, 24 * 60); RaisePropertyChanged(); } }
+
+        public override bool ShouldTrigger(ISequenceItem previousItem, ISequenceItem nextItem) => NightManagerRuntime.Current?.Phone.Paused == true;
+
+        public override async Task Execute(ISequenceContainer context, IProgress<ApplicationStatus> progress, CancellationToken token) {
+            var runtime = NightManagerRuntime.Current;
+            if (runtime is null || !runtime.Phone.Paused) {
+                return;
+            }
+            runtime.SendEvent(EventKinds.SequencePaused, Severity.Info, "Paused from the phone", "The sequence is holding between two instructions. Tap Resume in the app to carry on.");
+            progress?.Report(new ApplicationStatus { Status = "Paused from the phone" });
+            await runtime.Phone.HoldIfPausedAsync(MaxWaitMinutes > 0 ? TimeSpan.FromMinutes(MaxWaitMinutes) : null, token);
+            runtime.SendEvent(EventKinds.SequenceResumed, Severity.Info, "Sequence resumed", null);
+        }
+
+        public override object Clone() => new PauseFromPhoneTrigger(this);
+
+        public override string ToString() => $"Category: {Category}, Item: {nameof(PauseFromPhoneTrigger)}, MaxWaitMinutes: {MaxWaitMinutes}";
+    }
+
     /// <summary>A quiet progress push every N light frames and/or every N minutes.</summary>
     [Export(typeof(ISequenceTrigger))]
     [ExportMetadata("Name", "Progress to my phone")]

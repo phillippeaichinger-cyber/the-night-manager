@@ -57,6 +57,24 @@ namespace NightManager.Plugin.Runtime {
             return Jpeg(ToDisplay(image), quality);
         }
 
+        /// <summary>
+        /// The full-size best sub (docs/RIG-VOICE.md): the long edge at most <paramref name="maxEdge"/>, stretched like the
+        /// thumbnail, and encoded again at a lower quality while it is over <paramref name="maxBytes"/>. Scaled down before
+        /// the stretch, so only ~3 megapixels are touched.
+        /// </summary>
+        public static EncodedThumbnail EncodeFull(BitmapSource source, int maxEdge, int quality, int maxBytes) {
+            if (source is null || source.PixelWidth == 0 || source.PixelHeight == 0) return null;
+            var (w, _) = NightManager.Core.LocalLink.PreviewPolicy.PreviewSize(source.PixelWidth, source.PixelHeight, maxEdge);
+            var scale = (double)w / source.PixelWidth;
+            BitmapSource image = scale < 1.0 ? new TransformedBitmap(source, new ScaleTransform(scale, scale)) : source;
+            var display = ToDisplay(image);
+            var bytes = Jpeg(display, quality);
+            for (var q = quality - 8; bytes.Length > maxBytes && q >= 64; q -= 8) {
+                bytes = Jpeg(display, q);
+            }
+            return bytes.Length > maxBytes ? null : new EncodedThumbnail(bytes, display.PixelWidth, display.PixelHeight);
+        }
+
         /// <summary>A native-resolution crop for zooming in (the local link only).</summary>
         public static byte[] EncodeCrop(BitmapSource source, NightManager.Core.LocalLink.PixelRect rect, int quality) {
             if (source is null) return null;

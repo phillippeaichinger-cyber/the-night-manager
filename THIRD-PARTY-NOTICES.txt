@@ -10,3 +10,9 @@ LibVLC 3.0.21 (libvlc.dll, libvlccore.dll and the modules under libvlc/win-x64/p
 LibVLCSharp 3.9.1 (LibVLCSharp.dll)
   Copyright (C) VideoLAN and the LibVLCSharp authors. Licensed under the GNU Lesser General Public License v2.1.
   Source: https://code.videolan.org/videolan/LibVLCSharp
+
+System.Management 8.0.0 (Launcher/System.Management.dll) and System.CodeDom 8.0.0 (Launcher/System.CodeDom.dll)
+  NuGet packages from Microsoft's .NET libraries, shipped next to the optional Startup helper
+  (Launcher/NightManager.Launcher.exe), which uses System.Management; System.CodeDom is a dependency of it.
+  Copyright (c) .NET Foundation and Contributors; (c) Microsoft Corporation. Licensed under the MIT License.
+  Source: https://github.com/dotnet/runtime   License: https://licenses.nuget.org/MIT

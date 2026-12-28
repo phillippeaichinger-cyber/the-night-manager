@@ -15,7 +15,7 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "MessageBoxSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class NotifyPhoneInstruction : SequenceItem, IValidatable {
-        private string title = "Observatory update";
+        private string title = "{rig}";
         private string message = string.Empty;
         private string severity = Core.Contracts.Severity.Info;
         private bool attachImage;
@@ -94,7 +94,7 @@ namespace NightManager.Plugin.Sequencer {
             if (NightManagerRuntime.Current is not { IsPaired: true }) {
                 // Shown in NINA's pre-start checklist, but never a reason to fail: the message is
                 // queued and delivered once the observatory is paired.
-                found.Add("The Night Manager is not paired with the app yet; this notification will be delivered after pairing.");
+                found.Add("The Night Manager is not paired with the app yet: this instruction will fail until it is (Options → Plugins → The Night Manager).");
             }
 
             Issues = found;
@@ -103,20 +103,16 @@ namespace NightManager.Plugin.Sequencer {
 
         public override Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
             token.ThrowIfCancellationRequested();
-            // Queued durably, so it is delivered even if the internet is down right now. Never fails the sequence.
+            // Queued durably, so it is delivered even if the internet is down right now. When it can't reach the phone
+            // at all (not paired, switched off) this instruction fails with the reason, rather than saying nothing.
             var runtime = NightManagerRuntime.Current;
-            if (runtime is null) {
-                return Task.CompletedTask;
+            var title = Core.Sequencing.MessageTokens.Resolve(Title, runtime?.CurrentSnapshot, runtime?.RigName);
+            var message = Core.Sequencing.MessageTokens.Resolve(Message, runtime?.CurrentSnapshot, runtime?.RigName);
+            if (AttachImage && runtime?.LatestFrameId is { } frameId) {
+                return PhoneInstructionBase.SendToPhone("Notify my phone", EventKinds.UserImage, Severity, string.IsNullOrWhiteSpace(title) ? "Message from your sequence" : title, message,
+                    new Dictionary<string, object> { ["frameId"] = frameId }, token);
             }
-            var title = Core.Sequencing.MessageTokens.Resolve(Title, runtime.CurrentSnapshot, runtime.RigName);
-            var message = Core.Sequencing.MessageTokens.Resolve(Message, runtime.CurrentSnapshot, runtime.RigName);
-            if (AttachImage && runtime.LatestFrameId is { } frameId) {
-                runtime.SendEvent(EventKinds.UserImage, Severity, string.IsNullOrWhiteSpace(title) ? "Message from your sequence" : title, message,
-                    new Dictionary<string, object> { ["frameId"] = frameId });
-            } else {
-                runtime.SendUserNotification(title, message, Severity);
-            }
-            return Task.CompletedTask;
+            return PhoneInstructionBase.SendToPhone("Notify my phone", EventKinds.UserNotification, Severity, title, message, null, token);
         }
 
         public override void AfterParentChanged() {

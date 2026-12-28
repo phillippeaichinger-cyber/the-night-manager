@@ -27,7 +27,7 @@ public static class OpticsAnalyzer {
     }
 
     /// <summary>The measured stars (positions in measured pixels, sizes in pixels of the sub) and the measured frame's size.</summary>
-    internal static (List<Star> Stars, int W, int H)? Stars(ushort[] pixels, int width, int height, int bitDepth = 16, bool bayered = false, CancellationToken token = default) {
+    internal static (List<Star> Stars, int W, int H)? Stars(ushort[] pixels, int width, int height, int bitDepth = 16, bool bayered = false, CancellationToken token = default, int minStars = MinStars, bool cleanHotPixels = false) {
         if (pixels.Length < width * height || width < 64 || height < 64) {
             return null;
         }
@@ -38,11 +38,21 @@ public static class OpticsAnalyzer {
         var saturation = (float)(((1 << Math.Clamp(bitDepth, 8, 16)) - 1) * bin * bin * 0.85);
         var (background, noise) = BackgroundMap(img, w, h, 64);
         token.ThrowIfCancellationRequested();
+        if (cleanHotPixels) {
+            CleanHotPixels(img, w, h, background, noise);
+        }
 
         var stars = Detect(img, w, h, background, noise, saturation);
         token.ThrowIfCancellationRequested();
-        if (stars.Count < MinStars) {
+        if (stars.Count < minStars) {
             return null;
+        }
+        // The brightest stars again in one fixed, wide aperture (for brightness compared between subs, FieldFlux).
+        foreach (var s in stars.Take(WideStars)) {
+            if (WideSum(img, w, h, s.X, s.Y) is double wide) {
+                s.WideFlux = wide;
+                s.WideSnr = wide / (noise * Math.Sqrt(Math.PI * WideRadius * WideRadius));
+            }
         }
 
         // Back to pixels of the saved sub.
@@ -103,6 +113,32 @@ public static class OpticsAnalyzer {
         return (img, w, h);
     }
 
+    /// <summary>
+    /// Flattens hot pixels and cosmic-ray hits (a raw sub has them by the hundred): one inside a star's aperture throws
+    /// its shape right off. A pixel is one when it stands well clear of the noise and over three times as far above its
+    /// darkest neighbour as its brightest edge neighbour is: even a star a pixel and a half across (FWHM) falls off less
+    /// steeply than that. It takes that neighbour's value. <paramref name="img"/> is the measuring copy, never NINA's.
+    /// </summary>
+    private static void CleanHotPixels(float[] img, int w, int h, float[] tiles, float noise) {
+        const int tile = 64;
+        var tx = (w + tile - 1) / tile;
+        var floor = 5 * noise;
+        for (var y = 1; y < h - 1; y++) {
+            var row = y * w;
+            var tileRow = (y / tile) * tx;
+            for (var x = 1; x < w - 1; x++) {
+                var i = row + x;
+                var v = img[i];
+                if (v - tiles[tileRow + x / tile] < floor) continue;
+                var edge = Math.Max(Math.Max(img[i - 1], img[i + 1]), Math.Max(img[i - w], img[i + w]));
+                if (v - edge < floor) continue;
+                var low = Math.Min(Math.Min(Math.Min(img[i - w - 1], img[i - w + 1]), Math.Min(img[i + w - 1], img[i + w + 1])),
+                    Math.Min(Math.Min(img[i - 1], img[i + 1]), Math.Min(img[i - w], img[i + w])));
+                if (v - low > 3 * (edge - low)) img[i] = edge;
+            }
+        }
+    }
+
     /// <summary>Median background per tile (sky gradients stay out of the star fluxes) and the frame's noise (MAD).</summary>
     private static (float[] Tiles, float Noise) BackgroundMap(float[] img, int w, int h, int tile) {
         int tx = (w + tile - 1) / tile, ty = (h + tile - 1) / tile;
@@ -155,6 +191,41 @@ public static class OpticsAnalyzer {
 
     // MARK: Stars
 
+    /// <summary>
+    /// Stars with a saturated core in a frame as saved: groups of pixels at or above <paramref name="level"/> (the
+    /// level the star detector refuses to measure, <see cref="StarShape.Saturation"/> per pixel), which the detector
+    /// skips without a word. A group is counted at its first pixel in reading order (none saturated within two
+    /// pixels before it, which also joins a colour sensor's same-colour pixels), and only when its surroundings are
+    /// lit too (three of the eight pixels around it at a quarter of the level or more): a hot pixel stands alone.
+    /// A bleeding column or a very bright star with spikes may count twice; that is rare next to the stars themselves.
+    /// </summary>
+    internal static int SaturatedStars(ushort[] pixels, int width, int height, int level) {
+        if (pixels.Length < (long)width * height || level <= 0) return 0;
+        var count = 0;
+        var quarter = level / 4;
+        for (var y = 2; y < height - 2; y++) {
+            var row = y * width;
+            for (var x = 2; x < width - 2; x++) {
+                if (pixels[row + x] < level) continue;
+                var first = pixels[row + x - 1] < level && pixels[row + x - 2] < level;
+                for (var dy = 1; dy <= 2 && first; dy++) {
+                    for (var dx = -2; dx <= 2; dx++) {
+                        if (pixels[row - dy * width + x + dx] >= level) { first = false; break; }
+                    }
+                }
+                if (!first) continue;
+                var lit = 0;
+                for (var dy = -1; dy <= 1; dy++) {
+                    for (var dx = -1; dx <= 1; dx++) {
+                        if ((dx != 0 || dy != 0) && pixels[row + dy * width + x + dx] >= quarter) lit++;
+                    }
+                }
+                if (lit >= 3) count++;
+            }
+        }
+        return count;
+    }
+
     internal sealed class Star {
         public double X, Y, Flux, Hfr, Fwhm, Eccentricity, Angle;
         /// <summary>Sky under the star above the smooth sky, in noise units: a galaxy or nebula behind it.</summary>
@@ -163,9 +234,45 @@ public static class OpticsAnalyzer {
         public double Snr;
         /// <summary>HFR against stars of the same brightness across the frame (the frame's median HFR = typical).</summary>
         public double Size;
+        /// <summary>The star's brightest pixel above the sky of its tile (measured units).</summary>
+        public double Peak;
+        /// <summary>
+        /// All the light in the star's final aperture above its local sky, every pixel counted (no threshold, unlike
+        /// <see cref="Flux"/>), ADU of the sub summed (a 2×2 measuring bin adds its four pixels, so the sum is unchanged).
+        /// </summary>
+        public double ApertureFlux;
+        /// <summary>
+        /// How many times longer the sub could be before this star's brightest pixel reaches the level the detector
+        /// treats as saturated (star and sky both grow with the exposure): 2 = it clips in a sub twice as long.
+        /// </summary>
+        public double Headroom = double.PositiveInfinity;
+        /// <summary>The star's light in the fixed wide aperture (<see cref="WideSum"/>), ADU; 0 when not measured (faint stars, the frame's edge).</summary>
+        public double WideFlux;
+        /// <summary>Signal-to-noise of <see cref="WideFlux"/>.</summary>
+        public double WideSnr;
     }
 
-    private static List<Star> Detect(float[] img, int w, int h, float[] tiles, float noise, float saturation) {
+    /// <summary>
+    /// Stars of a plane that is already one value per pixel (a dual-band sub's split colour plane, see
+    /// <see cref="DualBand.DualBandAnalyzer"/>): every star found is counted, the brightest <paramref name="maxStars"/>
+    /// are returned (sizes in the plane's pixels). Hot pixels in <paramref name="img"/> are flattened in place, so it
+    /// must be the caller's own copy.
+    /// </summary>
+    internal static (List<Star> Stars, int Found) PlaneStars(float[] img, int w, int h, float saturation, int maxStars, CancellationToken token = default) {
+        if (img.Length < w * h || w < 64 || h < 64) {
+            return ([], 0);
+        }
+        var (background, noise) = BackgroundMap(img, w, h, 64);
+        token.ThrowIfCancellationRequested();
+        CleanHotPixels(img, w, h, background, noise);
+        var stars = Detect(img, w, h, background, noise, saturation, maxStars, out var found);
+        return (stars, found);
+    }
+
+    private static List<Star> Detect(float[] img, int w, int h, float[] tiles, float noise, float saturation) =>
+        Detect(img, w, h, tiles, noise, saturation, MaxStars, out _);
+
+    private static List<Star> Detect(float[] img, int w, int h, float[] tiles, float noise, float saturation, int maxStars, out int count) {
         const int tile = 64;
         var tx = (w + tile - 1) / tile;
         const int r = 7;
@@ -187,13 +294,16 @@ public static class OpticsAnalyzer {
                 if (!peak) continue;
                 if (Measure(img, w, x, y, r, bg, noise, saturation) is { } star) {
                     star.Glow = (bg - sky[(y / tile) * tx + x / tile]) / noise;
+                    star.Peak = v - bg;
+                    star.Headroom = v > bg ? Math.Max(1, (saturation - bg) / (v - bg)) : double.PositiveInfinity;
                     found.Add(star);
                 }
                 x += 2;
             }
         }
         // The brightest unsaturated stars measure best; a cap keeps dense fields fast.
-        return found.OrderByDescending(s => s.Flux).Take(MaxStars).ToList();
+        count = found.Count;
+        return found.OrderByDescending(s => s.Flux).Take(maxStars).ToList();
     }
 
     private static Star? Measure(float[] img, int w, int cx, int cy, int r, float bg, float noise, float saturation) {
@@ -256,14 +366,53 @@ public static class OpticsAnalyzer {
             hfr = HalfFluxRadius(img, w, mx, my, aperture, local, 0, 0);
         }
         if (hfr < 0.3) return null;
+        var apertureFlux = ApertureSum(img, w, h, mx, my, aperture, local);
         // Thresholding trims the wings, so the moments under-read a star's width: FWHM comes from the half-flux radius
         // (for a Gaussian star both are 1.1774σ × 2 and 1.1774σ, so FWHM = 2 × HFR).
         return new Star {
-            X = mx, Y = my, Flux = total, Hfr = hfr, Snr = total / (noise * Math.Sqrt(Math.PI * aperture * aperture)),
+            X = mx, Y = my, Flux = total, ApertureFlux = apertureFlux, Hfr = hfr, Snr = total / (noise * Math.Sqrt(Math.PI * aperture * aperture)),
             Fwhm = 2 * hfr,
             Eccentricity = Math.Sqrt(Math.Max(0, 1 - l2 / l1)),
             Angle = 0.5 * Math.Atan2(2 * mxy, mxx - myy),
         };
+    }
+
+    /// <summary>Sum of every pixel inside the aperture minus the local sky (the star's background-subtracted flux).</summary>
+    private static double ApertureSum(float[] img, int w, int h, double mx, double my, double aperture, float local) {
+        double sum = 0;
+        for (var y = Math.Max(0, (int)(my - aperture)); y <= Math.Min(h - 1, (int)Math.Ceiling(my + aperture)); y++) {
+            for (var x = Math.Max(0, (int)(mx - aperture)); x <= Math.Min(w - 1, (int)Math.Ceiling(mx + aperture)); x++) {
+                double dx = x - mx, dy = y - my;
+                if (dx * dx + dy * dy <= aperture * aperture) sum += img[y * w + x] - local;
+            }
+        }
+        return sum;
+    }
+
+    /// <summary>Stars per frame (or patch) measured in the wide aperture: the brightest.</summary>
+    internal const int WideStars = 250;
+    /// <summary>The wide aperture's radius and its sky ring (measured pixels): the same for every star and every sub.</summary>
+    internal const double WideRadius = 12, WideRingInner = 15, WideRingOuter = 20;
+
+    /// <summary>
+    /// All the light within <see cref="WideRadius"/> of a star above the median of a ring well outside it. The aperture
+    /// that measures a star's size follows the star (3 × HFR + 2), and its sky ring with it, so the same star reads a few
+    /// percent brighter when it is soft (measured on real subs: +3 to +7 % for stars 20–40 % bigger). A fixed aperture
+    /// doesn't. Null near the frame's edge.
+    /// </summary>
+    private static double? WideSum(float[] img, int w, int h, double mx, double my) {
+        if (mx - WideRingOuter < 1 || my - WideRingOuter < 1 || mx + WideRingOuter > w - 2 || my + WideRingOuter > h - 2) return null;
+        var ring = new List<float>(600);
+        double sum = 0;
+        var count = 0;
+        for (var y = (int)(my - WideRingOuter); y <= (int)Math.Ceiling(my + WideRingOuter); y++) {
+            for (var x = (int)(mx - WideRingOuter); x <= (int)Math.Ceiling(mx + WideRingOuter); x++) {
+                double dx = x - mx, dy = y - my, rr = dx * dx + dy * dy;
+                if (rr <= WideRadius * WideRadius) { sum += img[y * w + x]; count++; }
+                else if (rr >= WideRingInner * WideRingInner && rr <= WideRingOuter * WideRingOuter) ring.Add(img[y * w + x]);
+            }
+        }
+        return ring.Count < 50 ? null : sum - count * (double)Median(ring);
     }
 
     /// <summary>Width of the sky ring outside a star's aperture.</summary>
@@ -323,9 +472,9 @@ public static class OpticsAnalyzer {
     // MARK: Fits
 
     /// <summary>Stars on more glow than this (noise units above the smooth sky) are left out of the fits.</summary>
-    private const double GlowLimit = 1.5;
+    internal const double GlowLimit = 1.5;
     /// <summary>Stars fainter than this signal-to-noise are left out of the fits.</summary>
-    private const double MinSnr = 25;
+    internal const double MinSnr = 25;
 
     internal static OpticsReport Summarize(List<Star> all, int w, int h, double? scale) {
         double Nx(Star s) => 2 * s.X / (w - 1) - 1;

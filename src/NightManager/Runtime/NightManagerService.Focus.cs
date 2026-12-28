@@ -21,7 +21,9 @@ namespace NightManager.Plugin.Runtime {
         private void RecordFocusRun(AutofocusResult result) {
             try {
                 lock (focusGate) {
-                    if (Focus().Add(result)) Focus().Save(FocusHistoryPath);
+                    // Where the telescope points now (the run has just finished): for the model's altitude term.
+                    var altitude = collector?.DriftContextNow()?.Altitude;
+                    if (Focus().Add(result, altitude)) Focus().Save(FocusHistoryPath);
                 }
             } catch (Exception ex) {
                 NinaLog.Instance.Debug($"Autofocus run not recorded for the focus coach: {ex.Message}");
@@ -56,8 +58,11 @@ namespace NightManager.Plugin.Runtime {
             try {
                 Core.Contracts.FocusAdviceItem advice;
                 lock (focusGate) {
-                    if (Focus().Runs.Count == 0) return "No autofocus runs recorded yet.";
-                    advice = FocusCoach.Assess(Focus().Runs, DateTimeOffset.UtcNow, SyncEngine.NewId);
+                    // Nothing recorded and nothing typical to say either: no item. With typical values the first night gets its hint.
+                    if (Focus().Runs.Count == 0 && fleetStart?.Focus is null) return "No autofocus runs recorded yet.";
+                    var ratio = profiles?.ActiveProfile?.TelescopeSettings?.FocalRatio;
+                    advice = FocusCoach.Assess(Focus().Runs, DateTimeOffset.UtcNow, SyncEngine.NewId, fleetStart?.Focus,
+                        new FocusOptics(ratio is double f && f > 0 && double.IsFinite(f) ? f : null, Settings.FocuserStepMicrons));
                 }
                 Enqueue(advice);
                 sync?.Wake();

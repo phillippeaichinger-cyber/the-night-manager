@@ -206,6 +206,21 @@
         <mini:MiniTrigger />
     </DataTemplate>
 
+    <!-- Pause from my phone (trigger) -->
+    <DataTemplate DataType="{x:Type local:PauseFromPhoneTrigger}">
+        <nina:SequenceBlockView>
+            <nina:SequenceBlockView.SequenceItemContent>
+                <WrapPanel Orientation="Horizontal">
+                    <TextBlock Text="Holds after the sub in progress when you tap Pause in the app. Hold at most (min, 0 = until resumed)" VerticalAlignment="Center" Margin="0,0,5,0" />
+                    <TextBox MinWidth="40" Text="{Binding MaxWaitMinutes}" VerticalAlignment="Center" />
+                </WrapPanel>
+            </nina:SequenceBlockView.SequenceItemContent>
+        </nina:SequenceBlockView>
+    </DataTemplate>
+    <DataTemplate x:Key="NightManager.Plugin.Sequencer.PauseFromPhoneTrigger_Mini">
+        <mini:MiniTrigger />
+    </DataTemplate>
+
     <!-- Loop until finished from phone (condition) -->
     <DataTemplate DataType="{x:Type local:LoopUntilFinishedFromPhoneCondition}">
         <nina:SequenceBlockView>

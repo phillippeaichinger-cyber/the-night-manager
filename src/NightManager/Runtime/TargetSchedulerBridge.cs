@@ -21,12 +21,25 @@ namespace NightManager.Plugin.Runtime {
         private readonly SchedulerTracker tracker = new();
         private readonly Action<SchedulerEventInfo> onEvent;
         private readonly Action onChanged;
+        private readonly Func<bool> sequenceRunning;
         private bool subscribed;
 
-        public TargetSchedulerBridge(IMessageBroker broker, Action<SchedulerEventInfo> onEvent, Action onChanged) {
+        /// <param name="sequenceRunning">Whether NINA's sequence is running: TS's last announcement only leads tonight's plan then.</param>
+        public TargetSchedulerBridge(IMessageBroker broker, Action<SchedulerEventInfo> onEvent, Action onChanged, Func<bool> sequenceRunning) {
             this.broker = broker;
             this.onEvent = onEvent;
             this.onChanged = onChanged;
+            this.sequenceRunning = sequenceRunning;
+        }
+
+        /// <summary>What TS announced it is doing, while NINA's sequence runs; null otherwise (a stopped sequence's last block is stale).</summary>
+        private SchedulerState LiveBlock() {
+            try {
+                return sequenceRunning() ? tracker.Current : null;
+            } catch (Exception ex) {
+                NinaLog.Instance.Debug($"Sequence state unknown for tonight's plan: {ex.Message}");
+                return null;
+            }
         }
 
         public static string DatabasePath => Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "SchedulerPlugin", "schedulerdb.sqlite");
@@ -93,8 +106,11 @@ namespace NightManager.Plugin.Runtime {
 
         // MARK: Projects and tonight's plan
 
-        /// <summary>TS's plan from a given local start time (null when its API is off or doesn't answer).</summary>
-        public async Task<IReadOnlyList<PlanEntry>> PreviewAsync(string profileId, DateTime startLocal, CancellationToken token) {
+        /// <summary>
+        /// TS's plan from a given local start time (null when its API is off or doesn't answer). With
+        /// <paramref name="fromNow"/>, it's tonight's plan from now: led by what TS is imaging, as in <see cref="BuildPlanAsync"/>.
+        /// </summary>
+        public async Task<IReadOnlyList<PlanEntry>> PreviewAsync(string profileId, DateTime startLocal, CancellationToken token, bool fromNow = false) {
             if (!File.Exists(DatabasePath)) {
                 return null;
             }
@@ -102,10 +118,15 @@ namespace NightManager.Plugin.Runtime {
             if (!data.ApiEnabled) {
                 return null;
             }
+            var live = fromNow ? LiveBlock() : null;
+            if (live is not null && SchedulerPlanMerge.LiveEnd(live, DateTimeOffset.Now) is DateTimeOffset liveEnd) {
+                startLocal = liveEnd.ToLocalTime().DateTime;
+            }
             var start = startLocal.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
             var url = $"http://localhost:{data.ApiPort}/ts/v0/profiles/{Uri.EscapeDataString(profileId)}/preview?startTime={Uri.EscapeDataString(start)}";
             var json = await Http.GetStringAsync(url, token);
-            return SchedulerPreview.Parse(json, data.ProjectOfTarget);
+            var preview = SchedulerPreview.Parse(json, data.ProjectOfTarget);
+            return live is null ? preview : SchedulerPlanMerge.Merge(live, preview, DateTimeOffset.Now, projects: data.Projects);
         }
 
         /// <summary>Reads projects (with progress) for this profile and, if TS's API is on, tonight's plan.</summary>
@@ -121,10 +142,14 @@ namespace NightManager.Plugin.Runtime {
 
             if (data.ApiEnabled) {
                 try {
-                    var start = DateTime.Now.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
+                    // TS's preview plans from scratch and doesn't know it's part-way through a target, so it's asked
+                    // from the end of the current block, and the live block leads the plan (SchedulerPlanMerge).
+                    var live = LiveBlock();
+                    var now = DateTimeOffset.Now;
+                    var start = SchedulerPlanMerge.PreviewStart(live, now).ToLocalTime().DateTime.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
                     var url = $"http://localhost:{data.ApiPort}/ts/v0/profiles/{Uri.EscapeDataString(profileId)}/preview?startTime={Uri.EscapeDataString(start)}";
                     var json = await Http.GetStringAsync(url, token);
-                    plan = SchedulerPreview.Parse(json, data.ProjectOfTarget);
+                    plan = SchedulerPlanMerge.Merge(live, SchedulerPreview.Parse(json, data.ProjectOfTarget), DateTimeOffset.Now, projects: data.Projects);
                     generated = DateTimeOffset.UtcNow;
                 } catch (OperationCanceledException) when (token.IsCancellationRequested) {
                     throw;

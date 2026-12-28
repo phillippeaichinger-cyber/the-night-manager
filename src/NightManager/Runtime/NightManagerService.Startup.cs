@@ -17,6 +17,20 @@ namespace NightManager.Plugin.Runtime {
         private const string RunValueName = "NightManagerLauncher";
         private const string LauncherExeName = "NightManager.Launcher.exe";
         private readonly object launcherGate = new();
+        /// <summary>A newer Launcher is waiting for the running one (its watcher) to step aside.</summary>
+        private volatile bool launcherUpdatePending;
+
+        /// <summary>The restart tick on this PC, for the options page.</summary>
+        public string RestartSummary {
+            get {
+                var settings = LauncherSettings;
+                if (!settings.AllowRestart) return "Off: NINA can't be closed or restarted from the app.";
+                var running = false;
+                try { running = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(LauncherExeName)).Length > 0; } catch (Exception) { }
+                return running ? "On: the Launcher is watching NINA. It restarts NINA only when someone asks from the app."
+                    : "On: the Launcher's watcher starts in a moment, and at every Windows logon.";
+            }
+        }
 
         private string LauncherDirectory => Path.Combine(RootDirectory, "launcher");
 
@@ -60,6 +74,9 @@ namespace NightManager.Plugin.Runtime {
                 if (!settings.Enabled) {
                     return "Off: NINA isn't started when this PC starts." + found;
                 }
+                if (!planFeatures.Has(NightManager.Core.Plans.PlanFeatures.Startup)) {
+                    return "On, but Startup is part of Pro: on the owner's plan NINA isn't started by itself." + found;
+                }
                 if (inventory is { NinaFound: false }) {
                     return $"NINA wasn't found at {inventory.NinaPath}: set its location below.";
                 }
@@ -102,6 +119,7 @@ namespace NightManager.Plugin.Runtime {
             merged.Save(InstallationSettingsPath);
             Installation = merged;
             ApplyLauncher();
+            EnsureWatcher();
             StatusChanged?.Invoke(this, EventArgs.Empty);
             if (lifetime is { } life) {
                 _ = Task.Run(() => SendStartupInventoryAsync(life.Token));
@@ -159,7 +177,7 @@ namespace NightManager.Plugin.Runtime {
         private void ApplyLauncher() {
             lock (launcherGate) {
                 try {
-                    if (!LauncherSettings.Enabled) {
+                    if (!LauncherSettings.RunsAtLogon) {
                         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
                         if (key?.GetValue(RunValueName) is not null) {
                             key.DeleteValue(RunValueName, throwOnMissingValue: false);
@@ -184,6 +202,15 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
+        /// <summary>The Launcher is up to date: a "step aside" note left for its watcher must not stop the next one.</summary>
+        private void ClearLauncherUpdateRequest() {
+            launcherUpdatePending = false;
+            try {
+                File.Delete(Path.Combine(LauncherDirectory, NinaWatcher.UpdateFileName));
+            } catch (Exception) {
+            }
+        }
+
         /// <summary>Copies the plugin's Launcher when it differs, unless it's running (it holds its files then).</summary>
         private void CopyLauncher() {
             var source = BundledLauncherDirectory;
@@ -197,12 +224,21 @@ namespace NightManager.Plugin.Runtime {
                 return !target.Exists || target.Length != bundled.Length || target.LastWriteTimeUtc != bundled.LastWriteTimeUtc;
             });
             if (!changed) {
+                ClearLauncherUpdateRequest();
                 return;
             }
             if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(LauncherExeName)).Length > 0) {
-                NinaLog.Instance.Info("Startup: the Launcher is running; it's updated next time NINA starts.");
+                // Its watcher part stays running: ask it to step aside (it does once it's idle), and copy next time round.
+                try {
+                    Directory.CreateDirectory(LauncherDirectory);
+                    File.WriteAllText(Path.Combine(LauncherDirectory, NinaWatcher.UpdateFileName), DateTimeOffset.UtcNow.ToString("O"));
+                } catch (IOException) {
+                }
+                launcherUpdatePending = true;
+                NinaLog.Instance.Info("Startup: the Launcher is running; it's asked to stop and is updated in a moment.");
                 return;
             }
+            launcherUpdatePending = false;
             try {
                 Directory.CreateDirectory(LauncherDirectory);
                 foreach (var file in files) {
@@ -210,6 +246,7 @@ namespace NightManager.Plugin.Runtime {
                     File.Copy(file, target, overwrite: true);
                     File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(file));
                 }
+                ClearLauncherUpdateRequest();
                 NinaLog.Instance.Info($"Startup: Launcher installed in {LauncherDirectory}.");
             } catch (IOException ex) {
                 // Another NINA on this PC is copying it at the same moment: its copy will do.

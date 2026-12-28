@@ -110,8 +110,8 @@ public class StartupInventoryBuilderTests {
 }
 
 public class LaunchPlannerTests {
-    private static readonly ProfileInfo Right = new() { Id = "11111111-1111-1111-1111-111111111111", Name = "FF130 RIGHT" };
-    private static readonly ProfileInfo Left = new() { Id = "22222222-2222-2222-2222-222222222222", Name = "FF130 LEFT" };
+    private static readonly ProfileInfo Right = new() { Id = "11111111-1111-1111-1111-111111111111", Name = "Rig B" };
+    private static readonly ProfileInfo Left = new() { Id = "22222222-2222-2222-2222-222222222222", Name = "Rig A" };
     private const string Sequence = @"C:\Seq\TS_Loop_West.json";
 
     private static LaunchPlanner.Context Context(StartupPlan plan, ISet<string>? allowed = null, ISet<string>? running = null, ISet<string>? resume = null) => new() {
@@ -133,7 +133,7 @@ public class LaunchPlannerTests {
     [Test]
     public void TheMasterStartsFirstAndTheOthersADelayAfter() {
         var steps = LaunchPlanner.Plan(Context(Twin()));
-        Assert.That(steps.Select(s => s.ProfileName), Is.EqualTo(new[] { "FF130 RIGHT", "FF130 LEFT" }));
+        Assert.That(steps.Select(s => s.ProfileName), Is.EqualTo(new[] { "Rig B", "Rig A" }));
         Assert.That(steps[0].DelayBefore, Is.EqualTo(TimeSpan.Zero));
         Assert.That(steps[1].DelayBefore, Is.EqualTo(TimeSpan.FromSeconds(60)));
     }
@@ -221,8 +221,8 @@ public class LaunchPlannerTests {
 }
 
 public class LauncherRunnerTests {
-    private static readonly ProfileInfo Right = new() { Id = "11111111-1111-1111-1111-111111111111", Name = "FF130 RIGHT" };
-    private static readonly ProfileInfo Left = new() { Id = "22222222-2222-2222-2222-222222222222", Name = "FF130 LEFT" };
+    private static readonly ProfileInfo Right = new() { Id = "11111111-1111-1111-1111-111111111111", Name = "Rig B" };
+    private static readonly ProfileInfo Left = new() { Id = "22222222-2222-2222-2222-222222222222", Name = "Rig A" };
     private string root = null!;
     private ApiCredential credential = null!;
 
@@ -256,9 +256,20 @@ public class LauncherRunnerTests {
         public LauncherPlanResponse? Plan;
         public readonly List<LauncherStatus> Statuses = [];
         public int PlanCalls;
+        /// <summary>Answers to the next plan requests, in order; once used up, <see cref="Plan"/> answers as before.</summary>
+        public readonly Queue<ApiResult> PlanAnswers = new();
+        /// <summary>The host's clock, so each request's time is recorded.</summary>
+        public Func<DateTimeOffset>? Clock;
+        public readonly List<(string Path, DateTimeOffset At)> Calls = [];
+        public IEnumerable<DateTimeOffset> PlanTimes => Calls.Where(c => c.Path == LauncherRunner.PlanPath).Select(c => c.At);
+        /// <summary>Plan requests throw, as a transport does for a failure it doesn't turn into a status 0 answer.</summary>
+        public bool PlanThrows;
         public Task<ApiResult> PostJsonAsync(string path, string json, ApiCredential? credential, CancellationToken token) {
+            if (Clock is not null) Calls.Add((path, Clock()));
             if (path == LauncherRunner.PlanPath) {
                 PlanCalls++;
+                if (PlanThrows) throw new HttpRequestException("No such host is known.");
+                if (PlanAnswers.TryDequeue(out var answer)) return Task.FromResult(answer);
                 return Task.FromResult(Plan is null ? new ApiResult(0, null, Error: "offline") : new ApiResult(200, NmJson.Serialize(Plan)));
             }
             Statuses.Add(NmJson.Deserialize<LauncherStatus>(json)!);
@@ -337,5 +348,295 @@ public class LauncherRunnerTests {
         var result2 = await new LauncherRunner(host, new Server { Plan = TwinPlan() }, () => credential, Path.Combine(root, "plan2.json")).RunAsync(Inputs(enabled: false), CancellationToken.None);
         Assert.That(result2.Status.Phase, Is.EqualTo("disabled"));
         Assert.That(host.Started, Is.Empty);
+    }
+
+    // MARK: 429 from launcher/plan (the server's limit: 60 an hour per observatory; Retry-After = seconds to the hour)
+
+    /// <summary>The Launcher's own boot wait (Program.cs leaves Inputs.NetworkWait at its default).</summary>
+    private static readonly TimeSpan BootWait = TimeSpan.FromMinutes(3);
+
+    private static ApiResult Refusal(int status, int? retryAfterSeconds) =>
+        new(status, """{"error":"rate_limited","message":"Too many startup requests."}""", retryAfterSeconds is { } s ? TimeSpan.FromSeconds(s) : null);
+
+    private static string Utc(DateTimeOffset at) => at.UtcDateTime.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + " UTC";
+
+    [TestCase(40)]
+    [TestCase(180)] // exactly the time left: asked again, at the deadline
+    public async Task A429WithRetryAfterWithinTheBootWaitAsksAgainExactlyThenAndNotBefore(int seconds) {
+        var host = new Host();
+        var boot = host.Now;
+        var log = new HubLinkTests.RecordingLog();
+        var server = new Server { Plan = TwinPlan(), Clock = () => host.Now };
+        server.PlanAnswers.Enqueue(Refusal(429, seconds));
+        var result = await new LauncherRunner(host, server, () => credential, Path.Combine(root, "plan.json"), log)
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+
+        Assert.That(server.PlanTimes, Is.EqualTo(new[] { boot, boot.AddSeconds(seconds) }));
+        Assert.That(result.UsedCachedPlan, Is.False);
+        Assert.That(result.Status.Phase, Is.EqualTo("started"));
+        var refused = log.Lines.Where(l => l.Message.Contains("refused")).ToList();
+        Assert.That(refused, Has.Count.EqualTo(1));
+        Assert.That(refused[0].Level, Is.EqualTo("Info"));
+        Assert.That(refused[0].Message, Does.Contain("trying again at " + Utc(boot.AddSeconds(seconds))));
+    }
+
+    [TestCase(181)]
+    [TestCase(3540)]
+    public async Task A429WithRetryAfterBeyondTheBootWaitUsesTheSavedPlanAtOnceWithoutAskingAgain(int seconds) {
+        var cache = Path.Combine(root, "plan.json");
+        File.WriteAllText(cache, NmJson.Serialize(TwinPlan()));
+        var host = new Host();
+        var boot = host.Now;
+        var log = new HubLinkTests.RecordingLog();
+        var server = new Server { Plan = TwinPlan(), Clock = () => host.Now };
+        server.PlanAnswers.Enqueue(Refusal(429, seconds));
+        var result = await new LauncherRunner(host, server, () => credential, cache, log)
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+
+        Assert.That(server.PlanCalls, Is.EqualTo(1));
+        Assert.That(result.UsedCachedPlan, Is.True);
+        Assert.That(server.Calls.First(c => c.Path == LauncherRunner.StatusPath).At, Is.EqualTo(boot), "no waiting before the saved plan is used");
+        Assert.That(host.Started.Select(a => a[1]), Is.EqualTo(new[] { Right.Id, Left.Id }));
+        // One Info line for the refusal; the fallback's own warning follows (see the wording tests below).
+        var refused = log.Lines.Where(l => l.Level == "Info" && l.Message.Contains("refused")).ToList();
+        Assert.That(refused, Has.Count.EqualTo(1));
+        Assert.That(refused[0].Message, Does.Contain("not asking again"));
+    }
+
+    [Test]
+    public async Task A429WithRetryAfterBeyondTheBootWaitAndNoSavedPlanGivesUpAtOnce() {
+        var host = new Host();
+        var boot = host.Now;
+        var server = new Server { Plan = TwinPlan(), Clock = () => host.Now };
+        server.PlanAnswers.Enqueue(Refusal(429, 3540));
+        var result = await new LauncherRunner(host, server, () => credential, Path.Combine(root, "plan.json"))
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+
+        Assert.That(server.PlanCalls, Is.EqualTo(1));
+        Assert.That(host.Waits, Is.Empty);
+        Assert.That(host.Now, Is.EqualTo(boot));
+        Assert.That(result.Status.Phase, Is.EqualTo("failed"));
+        Assert.That(result.Status.Message, Is.EqualTo("The server refused the startup plan for now and there is no saved plan."));
+        Assert.That(host.Started, Is.Empty);
+    }
+
+    [TestCase(1, 180, new[] { 0, 5 })]   // a Retry-After shorter than 5 s: still 5 s between requests
+    [TestCase(4, 180, new[] { 0, 5 })]
+    [TestCase(5, 180, new[] { 0, 5 })]
+    [TestCase(1, 3, new[] { 0 })]        // 5 s would pass the 3 s boot wait: no second request
+    public async Task AfterA429TheNextRequestWaitsAtLeastFiveSeconds(int retryAfterSeconds, int bootWaitSeconds, int[] expectedAt) {
+        var host = new Host();
+        var boot = host.Now;
+        var server = new Server { Plan = TwinPlan(), Clock = () => host.Now };
+        server.PlanAnswers.Enqueue(Refusal(429, retryAfterSeconds));
+        var log = new HubLinkTests.RecordingLog();
+        await new LauncherRunner(host, server, () => credential, Path.Combine(root, "plan.json"), log)
+            .RunAsync(Inputs() with { NetworkWait = TimeSpan.FromSeconds(bootWaitSeconds) }, CancellationToken.None);
+
+        Assert.That(server.PlanTimes, Is.EqualTo(expectedAt.Select(s => boot.AddSeconds(s))));
+        if (expectedAt.Length > 1) Assert.That(log.Lines.Single(l => l.Level == "Info" && l.Message.Contains("refused")).Message, Does.Contain("trying again at " + Utc(boot.AddSeconds(expectedAt[1]))));
+    }
+
+    // MARK: what the fallback says, by cause
+
+    [TestCase(3540, true)]
+    [TestCase(3540, false)]
+    [TestCase(null, true)]   // 429s without Retry-After until the boot wait ends
+    [TestCase(null, false)]
+    public async Task WhenTheServerRefusedTheFallbackSaysSoNotNoNetwork(int? retryAfterSeconds, bool saved) {
+        var cache = Path.Combine(root, "plan.json");
+        if (saved) File.WriteAllText(cache, NmJson.Serialize(TwinPlan()));
+        var host = new Host();
+        var server = new Server { Clock = () => host.Now };
+        for (var i = 0; i < 20; i++) server.PlanAnswers.Enqueue(Refusal(429, retryAfterSeconds));
+        var log = new HubLinkTests.RecordingLog();
+        var result = await new LauncherRunner(host, server, () => credential, cache, log)
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+
+        var warning = log.Lines.Where(l => l.Level == "Warning").Select(l => l.Message).Single();
+        Assert.That(warning, Is.EqualTo(saved
+            ? "Launcher: the server refused the plan for now; using the last saved plan."
+            : "Launcher: the server refused the plan for now and there is no saved plan; NINA isn't started."));
+        Assert.That(result.UsedCachedPlan, Is.True);
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("The server refused the startup plan for now and there is no saved plan."));
+    }
+
+    [TestCase(false, true)]
+    [TestCase(false, false)]
+    [TestCase(true, true)]   // a 429 first, then the network went: the last cause counts
+    [TestCase(true, false)]
+    public async Task WhenTheNetworkWasDownTheFallbackStillSaysNoNetwork(bool refusedFirst, bool saved) {
+        var cache = Path.Combine(root, "plan.json");
+        if (saved) File.WriteAllText(cache, NmJson.Serialize(TwinPlan()));
+        var host = new Host();
+        var server = new Server { Clock = () => host.Now }; // no plan: every other request fails as offline
+        if (refusedFirst) server.PlanAnswers.Enqueue(Refusal(429, null));
+        var log = new HubLinkTests.RecordingLog();
+        var result = await new LauncherRunner(host, server, () => credential, cache, log)
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+
+        var warning = log.Lines.Where(l => l.Level == "Warning").Select(l => l.Message).Single();
+        Assert.That(warning, Is.EqualTo(saved ? "Launcher: no network; using the last saved plan." : "Launcher: no network and no saved plan; NINA isn't started."));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("No network and no saved startup plan."));
+    }
+
+    [TestCase(429, null)]
+    [TestCase(429, 0)]
+    [TestCase(503, null)]
+    [TestCase(503, 40)] // only a 429's Retry-After is followed
+    [TestCase(500, null)]
+    public async Task OtherRefusalsKeepTheUsualScheduleUntilTheBootWaitEnds(int status, int? retryAfterSeconds) {
+        var host = new Host();
+        var boot = host.Now;
+        var server = new Server { Clock = () => host.Now };
+        for (var i = 0; i < 20; i++) server.PlanAnswers.Enqueue(Refusal(status, retryAfterSeconds));
+        var result = await new LauncherRunner(host, server, () => credential, Path.Combine(root, "plan.json"))
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+
+        // 5, 10, 20, then every 30 s; the next one (at 185 s) would be past the 3 min.
+        Assert.That(server.PlanTimes, Is.EqualTo(new[] { 0, 5, 15, 35, 65, 95, 125, 155 }.Select(s => boot.AddSeconds(s))));
+        Assert.That(result.Status.Phase, Is.EqualTo("failed"));
+    }
+
+    // MARK: the fallback names what went wrong (no network, an error answer, a rejected sign-in, not paired)
+
+    private static readonly int[] UsualSchedule = [0, 5, 15, 35, 65, 95, 125, 155];
+
+    /// <summary>Every plan request answered with <paramref name="answer"/> (null: the network is down, status 0).</summary>
+    private async Task<(LauncherRunner.Result Result, string Warning, int[] At, bool Started)> Fallback(ApiResult? answer, bool saved, bool paired = true, bool throws = false) {
+        var cache = Path.Combine(root, "plan.json");
+        if (saved) File.WriteAllText(cache, NmJson.Serialize(TwinPlan()));
+        var host = new Host();
+        var boot = host.Now;
+        var server = new Server { Clock = () => host.Now, PlanThrows = throws };
+        if (answer is not null) for (var i = 0; i < 20; i++) server.PlanAnswers.Enqueue(answer);
+        var log = new HubLinkTests.RecordingLog();
+        var result = await new LauncherRunner(host, server, () => paired ? credential : null, cache, log)
+            .RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+        return (result, log.Lines.Last(l => l.Level == "Warning").Message,
+            server.PlanTimes.Select(t => (int)(t - boot).TotalSeconds).ToArray(), host.Started.Count > 0);
+    }
+
+    [TestCase(false, true)]
+    [TestCase(false, false)]
+    [TestCase(true, true)]   // the request throws instead of answering status 0
+    [TestCase(true, false)]
+    public async Task NoHttpAnswerAtAllStillSaysNoNetwork(bool throws, bool saved) {
+        var (result, warning, at, started) = await Fallback(null, saved, throws: throws);
+        Assert.That(warning, Is.EqualTo(saved ? "Launcher: no network; using the last saved plan." : "Launcher: no network and no saved plan; NINA isn't started."));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("No network and no saved startup plan."));
+        Assert.That(at, Is.EqualTo(UsualSchedule));
+        Assert.That(started, Is.EqualTo(saved));
+    }
+
+    [TestCase(503, true)]
+    [TestCase(503, false)]
+    [TestCase(500, true)]
+    [TestCase(400, false)]
+    public async Task AnErrorAnswerSaysTheServerAnsweredWithAnErrorNotNoNetwork(int status, bool saved) {
+        var (result, warning, at, started) = await Fallback(Refusal(status, null), saved);
+        Assert.That(warning, Is.EqualTo(saved
+            ? $"Launcher: the server answered with an error (HTTP {status}); using the last saved plan."
+            : $"Launcher: the server answered with an error (HTTP {status}) and there is no saved plan; NINA isn't started."));
+        Assert.That(warning, Does.Not.Contain("no network"));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo($"The server answered with an error (HTTP {status}) and there is no saved startup plan."));
+        // Same retries as before: only the words changed.
+        Assert.That(at, Is.EqualTo(UsualSchedule));
+        Assert.That(started, Is.EqualTo(saved));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task A404StopsAtOnceAsBeforeAndSaysTheServerAnsweredWithAnError(bool saved) {
+        var (result, warning, at, _) = await Fallback(Refusal(404, null), saved);
+        Assert.That(at, Is.EqualTo(new[] { 0 }));
+        Assert.That(warning, Is.EqualTo(saved
+            ? "Launcher: the server answered with an error (HTTP 404); using the last saved plan."
+            : "Launcher: the server answered with an error (HTTP 404) and there is no saved plan; NINA isn't started."));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("The server answered with an error (HTTP 404) and there is no saved startup plan."));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task AnEmptySuccessAnswerSaysTheServerSentNoPlan(bool saved) {
+        var (result, warning, at, _) = await Fallback(new ApiResult(204, ""), saved);
+        Assert.That(warning, Is.EqualTo(saved
+            ? "Launcher: the server answered without a plan (HTTP 204); using the last saved plan."
+            : "Launcher: the server answered without a plan (HTTP 204) and there is no saved plan; NINA isn't started."));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("The server answered without a plan (HTTP 204) and there is no saved startup plan."));
+        Assert.That(at, Is.EqualTo(UsualSchedule));
+    }
+
+    [TestCase(401, true)]
+    [TestCase(401, false)]
+    public async Task ARejectedSignInSaysSoAndToPairThePcAgain(int status, bool saved) {
+        var (result, warning, at, started) = await Fallback(new ApiResult(status, """{"error":"unauthorized"}"""), saved);
+        const string Advice = " Pair this PC again: in NINA, Options → Plugins → The Night Manager → Pair, then type the code in The Night Manager app (Add observatory).";
+        Assert.That(at, Is.EqualTo(new[] { 0 }), "stops at once, as before");
+        Assert.That(warning, Is.EqualTo(saved
+            ? $"Launcher: the server rejected this PC's sign-in (HTTP {status}); using the last saved plan." + Advice
+            : $"Launcher: the server rejected this PC's sign-in (HTTP {status}) and there is no saved plan; NINA isn't started." + Advice));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo($"The server rejected this PC's sign-in (HTTP {status}) and there is no saved startup plan." + Advice));
+        Assert.That(started, Is.EqualTo(saved));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task A403IsAnErrorAnswerWithoutPairingAdviceAndStillStopsAtOnce(bool saved) {
+        var (result, warning, at, started) = await Fallback(new ApiResult(403, """{"error":"forbidden"}"""), saved);
+        Assert.That(at, Is.EqualTo(new[] { 0 }), "stops at once, as before");
+        Assert.That(warning, Is.EqualTo(saved
+            ? "Launcher: the server answered with an error (HTTP 403); using the last saved plan."
+            : "Launcher: the server answered with an error (HTTP 403) and there is no saved plan; NINA isn't started."));
+        Assert.That(warning, Does.Not.Contain("Pair"));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("The server answered with an error (HTTP 403) and there is no saved startup plan."));
+        Assert.That(started, Is.EqualTo(saved));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ASignInRejectedForTheClockSaysTheClockNeverPairAgain(bool saved) {
+        var (result, warning, at, _) = await Fallback(new ApiResult(401, null) { ClockSkew = true }, saved);
+        const string Advice = " Correct the time in Windows' date and time settings.";
+        Assert.That(at, Is.EqualTo(new[] { 0 }));
+        Assert.That(warning, Is.EqualTo(saved
+            ? "Launcher: the server rejected this PC's sign-in because the PC's clock is off; using the last saved plan." + Advice
+            : "Launcher: the server rejected this PC's sign-in because the PC's clock is off and there is no saved plan; NINA isn't started." + Advice));
+        Assert.That(warning, Does.Not.Contain("Pair"));
+        if (!saved) {
+            Assert.That(result.Status.Message, Is.EqualTo("The server rejected this PC's sign-in because the PC's clock is off and there is no saved startup plan." + Advice));
+            Assert.That(result.Status.Message, Does.Not.Contain("Pair"));
+        }
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task NotPairedSaysSoNotNoNetwork(bool saved) {
+        var (result, warning, at, _) = await Fallback(null, saved, paired: false);
+        Assert.That(at, Is.Empty, "nothing is asked without a pairing, as before");
+        Assert.That(warning, Is.EqualTo(saved
+            ? "Launcher: this PC isn't paired; using the last saved plan. Pair it: in NINA, Options → Plugins → The Night Manager → Pair, then type the code in The Night Manager app (Add observatory)."
+            : "Launcher: this PC isn't paired and there is no saved plan; NINA isn't started. Pair it: in NINA, Options → Plugins → The Night Manager → Pair, then type the code in The Night Manager app (Add observatory)."));
+        if (!saved) Assert.That(result.Status.Message, Is.EqualTo("This PC isn't paired and there is no saved startup plan. Pair it: in NINA, Options → Plugins → The Night Manager → Pair, then type the code in The Night Manager app (Add observatory)."));
+    }
+
+    [Test]
+    public async Task TheLastAnswerDecidesTheWording() {
+        // An error answer first, then the network went: "no network"; the network first, then an error answer: the error.
+        var host = new Host();
+        var server = new Server { Clock = () => host.Now };
+        server.PlanAnswers.Enqueue(Refusal(503, null));
+        var log = new HubLinkTests.RecordingLog();
+        await new LauncherRunner(host, server, () => credential, Path.Combine(root, "plan.json"), log).RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+        Assert.That(log.Lines.Last(l => l.Level == "Warning").Message, Is.EqualTo("Launcher: no network and no saved plan; NINA isn't started."));
+
+        var host2 = new Host();
+        var server2 = new Server { Clock = () => host2.Now };
+        for (var i = 0; i < 7; i++) server2.PlanAnswers.Enqueue(new ApiResult(0, null, Error: "offline"));
+        server2.PlanAnswers.Enqueue(Refusal(502, null));
+        var log2 = new HubLinkTests.RecordingLog();
+        await new LauncherRunner(host2, server2, () => credential, Path.Combine(root, "plan2.json"), log2).RunAsync(Inputs() with { NetworkWait = BootWait }, CancellationToken.None);
+        Assert.That(server2.PlanCalls, Is.EqualTo(8));
+        Assert.That(log2.Lines.Last(l => l.Level == "Warning").Message, Is.EqualTo("Launcher: the server answered with an error (HTTP 502) and there is no saved plan; NINA isn't started."));
     }
 }

@@ -21,6 +21,11 @@ public static class LaunchPlanner {
         public int DefaultDelaySeconds { get; init; } = StartupDefaults.DelaySeconds;
         /// <summary>Whether a file exists (the sequence may have been moved since it was chosen).</summary>
         public Func<string, bool> FileExists { get; init; } = File.Exists;
+        /// <summary>
+        /// (profile id, sequence path): the plugin has saved loop progress for this sequence that it would restore. NINA
+        /// is then started without "--runsequence", and the plugin starts the sequence once the progress is back.
+        /// </summary>
+        public Func<string, string, bool> RestoreFirst { get; init; } = (_, _) => false;
     }
 
     public static IReadOnlyList<LaunchStep> Plan(Context c) {
@@ -62,13 +67,16 @@ public static class LaunchPlanner {
             if (resuming && sequence is null) note ??= "It was imaging when the PC went down, but no sequence is set for this profile, so NINA starts without one.";
             var run = wantsRun && allowed;
 
+            var restoreFirst = run && c.RestoreFirst(profile.Id, sequence!);
+
             var args = new List<string> { "--profileid", profile.Id };
             if (sequence is not null) { args.Add("--sequencefile"); args.Add(sequence); }
-            if (run) args.Add("--runsequence");
+            if (run && !restoreFirst) args.Add("--runsequence");
 
             steps.Add(new LaunchStep {
                 ProfileId = profile.Id, ProfileName = name, DelayBefore = startedBefore ? delay : TimeSpan.Zero,
                 Arguments = args, SequencePath = sequence, RunSequence = run, Resuming = resuming && run, Note = note,
+                RestoreFirst = restoreFirst,
             });
             startedBefore = true;
         }

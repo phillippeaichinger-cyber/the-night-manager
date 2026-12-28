@@ -11,9 +11,12 @@ using NightManager.Core.Sync;
 
 // Usage: NightManager.Harness [apiBase] (default: Firebase emulator)
 var project = "demo-nightmanager";
-var apiBase = args.Length > 0 ? args[0] : $"http://127.0.0.1:5001/{project}/europe-west1/api";
-var authBase = "http://127.0.0.1:9099";
-var firestoreBase = $"http://127.0.0.1:8080/v1/projects/{project}/databases/(default)/documents";
+// Emulator hosts from the environment (emulators:exec sets them), so the harness also runs on non-default ports.
+string Host(string variable, string fallback) => Environment.GetEnvironmentVariable(variable) is { Length: > 0 } host ? host : fallback;
+var apiBase = args.Length > 0 ? args[0] : $"http://{Host("FUNCTIONS_EMULATOR_HOST", "127.0.0.1:5001")}/{project}/europe-west1/api";
+var authBase = $"http://{Host("FIREBASE_AUTH_EMULATOR_HOST", "127.0.0.1:9099")}";
+var firestoreBase = $"http://{Host("FIRESTORE_EMULATOR_HOST", "127.0.0.1:8080")}/v1/projects/{project}/databases/(default)/documents";
+var storageBase = $"http://{Host("FIREBASE_STORAGE_EMULATOR_HOST", "127.0.0.1:9199")}";
 using var http = new HttpClient();
 var failures = 0;
 
@@ -77,16 +80,35 @@ Check(await linked.FlushOnceAsync(CancellationToken.None) == FlushOutcome.Sent, 
 var frame = await FirestoreGet($"observatories/{obsId}/frames/{frameId}");
 Check(frame?["fields"]?["grade"] is not null, "frame stored with grade");
 var thumbPath = frame?["fields"]?["thumbnailPath"]?["stringValue"]?.GetValue<string>();
-var buckets = JsonNode.Parse(await http.GetStringAsync("http://127.0.0.1:9199/b?project=" + project));
+var buckets = JsonNode.Parse(await http.GetStringAsync($"{storageBase}/b?project=" + project));
 var bucketName = buckets?["items"]?.AsArray().Select(b => b?["id"]?.GetValue<string>() ?? b?["name"]?.GetValue<string>()).FirstOrDefault(b => b is not null) ?? $"{project}.appspot.com";
 // Unauthenticated reads must be refused (thumbnails are members-only); the emulator's admin token bypasses rules.
-var anonymous = await http.GetAsync($"http://127.0.0.1:9199/v0/b/{bucketName}/o/{Uri.EscapeDataString(thumbPath ?? "x")}?alt=media");
+var anonymous = await http.GetAsync($"{storageBase}/v0/b/{bucketName}/o/{Uri.EscapeDataString(thumbPath ?? "x")}?alt=media");
 Check(anonymous.StatusCode == System.Net.HttpStatusCode.Forbidden, "thumbnail is not publicly readable");
-using var adminRead = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:9199/v0/b/{bucketName}/o/{Uri.EscapeDataString(thumbPath ?? "x")}?alt=media");
+using var adminRead = new HttpRequestMessage(HttpMethod.Get, $"{storageBase}/v0/b/{bucketName}/o/{Uri.EscapeDataString(thumbPath ?? "x")}?alt=media");
 adminRead.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "owner");
 var thumb = await http.SendAsync(adminRead);
 Console.WriteLine($"      thumbnail GET {bucketName}/{thumbPath} -> {(int)thumb.StatusCode}");
 Check(thumb.IsSuccessStatusCode && (await thumb.Content.ReadAsByteArrayAsync()).Length == 4, "thumbnail uploaded by the plugin's transport");
+
+// --- Flight recorder: a failure frozen by the plugin's recorder, sent as one summary + one gzip'd file
+var recorder = new NightManager.Core.Recorder.FlightRecorder();
+recorder.AddSnapshot(new ObservatorySnapshot { Guider = new GuiderState { Connected = true, State = "guiding", RmsTotal = 0.6 } }, now.AddMinutes(-2));
+recorder.AddUsb(now.AddSeconds(-40), "ZWO USB device (03C3:120A)", added: false);
+recorder.AddEvent(new EventItem { Id = Guid.NewGuid().ToString("N"), Timestamp = now, Kind = EventKinds.DeviceDisconnected, Severity = Severity.Critical, Title = "Camera disconnected", Data = new Dictionary<string, object?> { ["device"] = "camera" } });
+var due = recorder.TakeDue(now.AddMinutes(2), new NightManager.Core.Recorder.RecordingContext("RedCat A", "2.0.0.0", "3.2.0.9001", null))!;
+var (recordingItem, recordingBytes) = NightManager.Core.Recorder.RecordingUpload.Build(due.Recording, due.Slot);
+main.Enqueue(recordingItem, recordingBytes);
+Check(await main.FlushOnceAsync(CancellationToken.None) == FlushOutcome.Sent, "flight recording sent");
+var night = (DateTimeOffset.UtcNow - TimeSpan.FromHours(12)).ToString("yyyyMMdd");
+var recordingDoc = await FirestoreGet($"observatories/{obsId}/recordings/A_{night}_1");
+Check(recordingDoc?["fields"]?["headline"]?["stringValue"]?.GetValue<string>()?.Contains("ZWO USB device") == true, "recording summary stored with its headline");
+var recordingPath = recordingDoc?["fields"]?["storagePath"]?["stringValue"]?.GetValue<string>() ?? "x";
+using var recordingRead = new HttpRequestMessage(HttpMethod.Get, $"{storageBase}/v0/b/{bucketName}/o/{Uri.EscapeDataString(recordingPath)}?alt=media");
+recordingRead.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "owner");
+var recordingFile = await http.SendAsync(recordingRead);
+var recordingBack = recordingFile.IsSuccessStatusCode ? NightManager.Core.Recorder.RecordingCodec.Decode(await recordingFile.Content.ReadAsByteArrayAsync()) : null;
+Check(recordingBack?.Headline == due.Recording.Headline, "recording file uploaded by the plugin's transport and readable");
 var setup = await FirestoreGet($"observatories/{obsId}/setups/A");
 Check(setup?["fields"]?["mainRigId"]?["stringValue"]?.GetValue<string>() == "A", "setup A has main rig A");
 Check(setup?["fields"]?["rigIds"]?["arrayValue"]?["values"]?.AsArray().Count == 2, "setup A groups both optical paths");

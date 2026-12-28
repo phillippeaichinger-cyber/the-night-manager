@@ -225,13 +225,23 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
+        /// <summary>
+        /// NINA's save finishes back on its UI thread, where these callers run: waiting there freezes NINA for good, so
+        /// the save runs on a pool thread and the wait is bounded.
+        /// </summary>
+        private void Save(ISequenceContainer container, string path) {
+            if (!Task.Run(() => sequence.SaveContainer(container, path, CancellationToken.None)).Wait(TimeSpan.FromSeconds(30))) {
+                throw new TimeoutException($"NINA didn't finish saving {Path.GetFileName(path)}.");
+            }
+        }
+
         /// <summary>Saves the current sequence next to NINA's own sequences before it's replaced.</summary>
         private string Backup() {
             var root = Root();
             var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "N.I.N.A", "NightManager backups");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, $"Before phone plan {DateTime.Now:yyyy-MM-dd HH-mm-ss}.json");
-            sequence.SaveContainer(root, path, CancellationToken.None).GetAwaiter().GetResult();
+            Save(root, path);
             return path;
         }
 
@@ -245,17 +255,19 @@ namespace NightManager.Plugin.Runtime {
                 for (var i = 2; File.Exists(path); i++) {
                     path = Path.Combine(folder, $"{safe} (from phone {i}).json");
                 }
-                sequence.SaveContainer(container, path, CancellationToken.None).GetAwaiter().GetResult();
+                Save(container, path);
             }
         }
 
         // MARK: Export (Import from NINA on the phone)
 
         /// <summary>The loaded Advanced Sequence as a plan: targets, coordinates, rotation and exposure lines.</summary>
-        public SequencePlan Export(string title) => OnUi(() => {
+        /// <param name="unfinishedOnly">Leave out targets the sequence has already finished (the readout check: what's left tonight).</param>
+        public SequencePlan Export(string title, bool unfinishedOnly = false) => OnUi(() => {
             var targets = new List<PlanTarget>();
             foreach (var container in sequence.GetAllTargetsInAdvancedSequence() ?? []) {
-                if (container is null || container.Status == SequenceEntityStatus.DISABLED || targets.Count >= SequencePlan.MaxTargets) {
+                if (container is null || container.Status == SequenceEntityStatus.DISABLED || targets.Count >= SequencePlan.MaxTargets
+                    || unfinishedOnly && container.Status is SequenceEntityStatus.FINISHED or SequenceEntityStatus.SKIPPED) {
                     continue;
                 }
                 var coordinates = container.Target?.InputCoordinates?.Coordinates?.Transform(Epoch.J2000);

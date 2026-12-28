@@ -76,10 +76,34 @@ public class SessionTrackerTests {
         Assert.That(totals.IntegrationSeconds, Is.EqualTo(1200));
         Assert.That(totals.AcceptedIntegrationSeconds, Is.EqualTo(900));
         Assert.That(totals.BestHfr, Is.EqualTo(2.0));
+        // Lights only (the flat isn't counted): the site comparison's transparency hint.
+        Assert.That(totals.MedianStars, Is.EqualTo(400));
         var m42 = totals.Targets.Single();
         Assert.That(m42.Filters.Select(f => (f.Filter, f.Frames, f.Accepted)), Is.EqualTo(new[] { ("Ha", 3, 2), ("OIII", 1, 1) }));
         Assert.That(ended.Item.EndReason, Is.EqualTo("manual"));
         Assert.That(tracker.CurrentSessionId, Is.Null);
+    }
+
+    [Test]
+    public void LiveSummary_CountsLightsOnly_UsableIsKeptTime_AndCalibrationApart() {
+        var tracker = new SessionTracker(StatePath);
+        tracker.OnFrame(Frame(0));
+        tracker.OnFrame(Frame(5, Verdicts.NotGraded));
+        tracker.OnFrame(Frame(10, Verdicts.Reject));
+        tracker.OnFrame(Frame(15, Verdicts.NotGraded, type: "FLAT"));
+        tracker.OnFrame(Frame(16, Verdicts.NotGraded, type: "FLAT"));
+        tracker.OnFrame(Frame(17, Verdicts.NotGraded, type: "DARKFLAT"));
+        tracker.OnFrame(Frame(18, Verdicts.NotGraded, type: "Bias"));
+
+        var s = tracker.Summary!;
+        Assert.Multiple(() => {
+            Assert.That(s.Frames, Is.EqualTo(3), "lights taken");
+            Assert.That(s.Accepted, Is.EqualTo(2), "kept: good and not yet graded");
+            Assert.That(s.Rejected, Is.EqualTo(1));
+            Assert.That(s.IntegrationSeconds, Is.EqualTo(600), "two kept 300 s subs");
+            Assert.That(s.Calibration, Is.EquivalentTo(new Dictionary<string, int> { ["flat"] = 2, ["darkFlat"] = 1, ["bias"] = 1 }));
+        });
+        Assert.That(tracker.End(T0.AddHours(1), "manual")!.Item.Totals.Calibration!["flat"], Is.EqualTo(2));
     }
 
     [Test]
@@ -300,6 +324,158 @@ public class CommandProcessorTests {
     }
 
     [Test]
+    public async Task CommandRunningWhenNinaStops_IsAnsweredAsInterrupted_AndNeverRunAgain() {
+        var path = Path.Combine(Path.GetTempPath(), "nm-cmd-" + Guid.NewGuid().ToString("N") + ".txt");
+        using var closing = new CancellationTokenSource();
+        allowed.Add(CommandTypes.ParkMount);
+        var park = Command(CommandTypes.ParkMount, "park-1");
+
+        try {
+            // The park is under way when NINA closes.
+            executor.OnPark = () => closing.Cancel();
+            Assert.ThrowsAsync<OperationCanceledException>(() => Create(path).ProcessAsync([park], closing.Token));
+            Assert.That(File.Exists(path + ".running"), Is.True);
+
+            executor.OnPark = null;
+            var restarted = Create(path);
+            var answers = restarted.TakeInterrupted();
+
+            Assert.That(answers, Has.Count.EqualTo(1));
+            Assert.That(answers[0].CommandId, Is.EqualTo(park.Id));
+            Assert.That(answers[0].CommandType, Is.EqualTo(CommandTypes.ParkMount));
+            Assert.That(answers[0].Outcome, Is.EqualTo(CommandOutcomes.Failed)); // the value every server accepts
+            Assert.That(answers[0].Interrupted, Is.True);
+            Assert.That(answers[0].Message, Does.Contain("unknown").And.Contain("Check the PC"));
+            Assert.That(restarted.TakeInterrupted(), Is.Empty); // given out once
+            Assert.That(File.Exists(path + ".running"), Is.False);
+
+            // The same command delivered again after the restart is never run a second time.
+            var again = await restarted.ProcessAsync([park], CancellationToken.None);
+            Assert.That(again, Is.Empty);
+            Assert.That(executor.Calls.Count(c => c == "park"), Is.EqualTo(1));
+            Assert.That(Create(path).TakeInterrupted(), Is.Empty); // and the next start has nothing to report
+        } finally {
+            File.Delete(path);
+            File.Delete(path + ".running");
+        }
+    }
+
+    [Test]
+    public async Task ABatchThatCrashesHalfWay_KeepsTheFinishedAnswer_AndReportsTheRestAsInterrupted() {
+        var path = Path.Combine(Path.GetTempPath(), "nm-cmd-" + Guid.NewGuid().ToString("N") + ".txt");
+        using var closing = new CancellationTokenSource();
+        allowed.Add(CommandTypes.ParkMount);
+        allowed.Add(CommandTypes.CloseDome);
+        var park = Command(CommandTypes.ParkMount, "park-1");
+        var close = Command(CommandTypes.CloseDome, "close-1");
+        close = close with { IssuedAt = park.IssuedAt.AddSeconds(1) };
+        // Stands in for the service's on-disk outbox: what was queued survives the crash.
+        var outbox = new List<CommandResultItem>();
+
+        try {
+            // One check-in brings both; the park finishes, then NINA closes while the roof is closing.
+            executor.OnClose = () => closing.Cancel();
+            Assert.ThrowsAsync<OperationCanceledException>(() => Create(path).ProcessAsync([park, close], closing.Token, outbox.Add));
+
+            Assert.That(outbox.Select(r => (r.CommandId, r.Outcome, r.Interrupted)), Is.EqualTo(new[] { (park.Id, CommandOutcomes.Executed, (bool?)null) }));
+            Assert.That(File.ReadAllLines(path + ".running"), Is.EqualTo(new[] { $"{close.Id}\t{CommandTypes.CloseDome}" }));
+
+            executor.OnClose = null;
+            var restarted = Create(path);
+            var interrupted = restarted.TakeInterrupted();
+            Assert.That(interrupted.Select(r => (r.CommandId, r.Interrupted)), Is.EqualTo(new[] { (close.Id, (bool?)true) }));
+
+            // Both delivered again after the restart: neither runs a second time.
+            Assert.That(await restarted.ProcessAsync([park, close], CancellationToken.None), Is.Empty);
+            Assert.That(executor.Calls.Count(c => c == "park"), Is.EqualTo(1));
+            Assert.That(executor.Calls.Count(c => c == "closeDome"), Is.EqualTo(1));
+        } finally {
+            File.Delete(path);
+            File.Delete(path + ".running");
+        }
+    }
+
+    [Test]
+    public async Task InterruptedAnswers_GoToTheOutboxFirst_WhenTakenByABatch() {
+        var path = Path.Combine(Path.GetTempPath(), "nm-cmd-" + Guid.NewGuid().ToString("N") + ".txt");
+        var outbox = new List<CommandResultItem>();
+
+        try {
+            File.WriteAllLines(path + ".running", [$"close-1\t{CommandTypes.CloseDome}"]);
+            await Create(path).ProcessAsync([Command(CommandTypes.AbortSequence, "abort-1")], CancellationToken.None, outbox.Add);
+
+            Assert.That(outbox.Select(r => (r.CommandId, r.Interrupted)), Is.EqualTo(new[] { ("close-1", (bool?)true), ("abort-1", (bool?)null) }));
+        } finally {
+            File.Delete(path);
+            File.Delete(path + ".running");
+        }
+    }
+
+    [Test]
+    public async Task ACrashBetweenTheTwoWrites_StillAnswersTheCommandAsInterrupted() {
+        // The running list is written first: a crash right after it leaves the command running but not in the processed
+        // list. The next start answers it as interrupted and never runs it.
+        var path = Path.Combine(Path.GetTempPath(), "nm-cmd-" + Guid.NewGuid().ToString("N") + ".txt");
+        allowed.Add(CommandTypes.ParkMount);
+        var park = Command(CommandTypes.ParkMount, "park-1");
+
+        try {
+            File.WriteAllLines(path + ".running", [$"{park.Id}\t{CommandTypes.ParkMount}"]);
+            Assert.That(File.Exists(path), Is.False);
+
+            var restarted = Create(path);
+            Assert.That(restarted.TakeInterrupted().Select(r => (r.CommandId, r.Interrupted)), Is.EqualTo(new[] { (park.Id, (bool?)true) }));
+            Assert.That(await restarted.ProcessAsync([park], CancellationToken.None), Is.Empty);
+            Assert.That(executor.Calls, Is.Empty);
+        } finally {
+            File.Delete(path);
+            File.Delete(path + ".running");
+        }
+    }
+
+    [Test]
+    public async Task InterruptedAnswer_ComesFirstInTheNextBatch_WhenNotTakenAtStart() {
+        var path = Path.Combine(Path.GetTempPath(), "nm-cmd-" + Guid.NewGuid().ToString("N") + ".txt");
+        allowed.Add(CommandTypes.CloseDome);
+        var close = Command(CommandTypes.CloseDome, "close-1");
+
+        try {
+            File.WriteAllLines(path, [close.Id]);
+            File.WriteAllLines(path + ".running", [$"{close.Id}\t{CommandTypes.CloseDome}"]);
+
+            var results = await Create(path).ProcessAsync([Command(CommandTypes.AbortSequence, "abort-1")], CancellationToken.None);
+
+            Assert.That(results.Select(r => (r.CommandType, r.Outcome, r.Interrupted)), Is.EqualTo(new[] {
+                (CommandTypes.CloseDome, CommandOutcomes.Failed, (bool?)true),
+                (CommandTypes.AbortSequence, CommandOutcomes.Executed, (bool?)null)
+            }));
+            Assert.That(executor.Calls, Is.EqualTo(new[] { "abort" })); // the dome isn't closed again blindly
+        } finally {
+            File.Delete(path);
+            File.Delete(path + ".running");
+        }
+    }
+
+    [Test]
+    public async Task FinishedCommands_LeaveNothingRunning() {
+        var path = Path.Combine(Path.GetTempPath(), "nm-cmd-" + Guid.NewGuid().ToString("N") + ".txt");
+
+        try {
+            allowed.Add(CommandTypes.ParkMount);
+            executor.Failing.Add("park");
+            var results = await Create(path).ProcessAsync([Command(CommandTypes.AbortSequence, "abort-1"), Command(CommandTypes.ParkMount, "park-1")], CancellationToken.None);
+
+            Assert.That(results.Select(r => r.Outcome), Is.EqualTo(new[] { CommandOutcomes.Executed, CommandOutcomes.Failed }));
+            Assert.That(results.All(r => r.Interrupted is null), Is.True);
+            Assert.That(File.Exists(path + ".running"), Is.False);
+            Assert.That(Create(path).TakeInterrupted(), Is.Empty);
+        } finally {
+            File.Delete(path);
+            File.Delete(path + ".running");
+        }
+    }
+
+    [Test]
     public async Task SafeShutdown_ContinuesPastFailures_AndSkipsMissingEquipment() {
         allowed.Add(CommandTypes.SafeShutdown);
         executor.Unavailable.Add(CommandTypes.CloseDome);
@@ -334,9 +510,33 @@ public class CommandProcessorTests {
 
         public Task StopGuidingAsync(CancellationToken token) => Run("stopGuiding");
 
-        public Task ParkMountAsync(CancellationToken token) => Run("park");
+        /// <summary>Runs during the park (e.g. NINA closing half-way through it).</summary>
+        public Action? OnPark { get; set; }
 
-        public Task CloseDomeAsync(CancellationToken token) => Run("closeDome");
+        public Task ParkMountAsync(CancellationToken token) {
+            if (OnPark is null) {
+                return Run("park");
+            }
+
+            Calls.Add("park");
+            OnPark();
+            token.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Runs during the roof close (e.g. NINA closing half-way through it).</summary>
+        public Action? OnClose { get; set; }
+
+        public Task CloseDomeAsync(CancellationToken token) {
+            if (OnClose is null) {
+                return Run("closeDome");
+            }
+
+            Calls.Add("closeDome");
+            OnClose();
+            token.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
 
         public Task WarmCameraAsync(CancellationToken token) => Run("warm");
 

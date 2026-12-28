@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Replay bench (docs/REPLAY-BENCH.md): runs the plugin's real analysis (frame statistics, the grader, the lasting
+    reference) over real nights in capture order, and the server's stack-value weights through the server's own code
+    (backend/functions/scripts/bench-ledger.ts). Reads frames and databases only; never writes next to them.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <UseWPF>false</UseWPF>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>NightManager.Bench</RootNamespace>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/NightManager.Core/NightManager.Core.csproj" />
+    <!-- Reading a Target Scheduler database as data (its acquired-image rows). -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11" />
+  </ItemGroup>
+</Project>

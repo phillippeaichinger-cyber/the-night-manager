@@ -48,6 +48,19 @@ public class SyncEngineTests {
     }
 
     [Test]
+    public void SendingSwitchedOff_QueuesNothing() {
+        var sending = false;
+        var engine = CreateEngine();
+        engine.Accepting = () => sending;
+        engine.Enqueue(OutboxTests.Event("e1"));
+        Assert.That(outbox.Count, Is.EqualTo(0));
+
+        sending = true;
+        engine.Enqueue(OutboxTests.Event("e2"));
+        Assert.That(outbox.Count, Is.EqualTo(1));
+    }
+
+    [Test]
     public async Task Success_SendsSignedBatchAndCompletesItems() {
         var engine = CreateEngine();
         engine.Enqueue(OutboxTests.Event("e1"));
@@ -119,6 +132,31 @@ public class SyncEngineTests {
     }
 
     [Test]
+    public async Task ClockStillRefused_IsAClockProblem_NeverPairAgain_AndKeepsData() {
+        var engine = CreateEngine();
+        engine.Enqueue(OutboxTests.Event("e1"));
+        transport.NextResponses.Enqueue(new ApiResult(401, "{\"error\":\"clock_skew\"}") { ClockSkew = true, ClockCorrection = TimeSpan.FromMinutes(12) });
+
+        Assert.That(await engine.FlushOnceAsync(CancellationToken.None), Is.EqualTo(FlushOutcome.TransientFailure));
+        Assert.That(engine.Status.State, Is.EqualTo(SyncState.Offline)); // not Unauthorized ("Unlinked: pair again")
+        Assert.That(engine.Status.LastError, Does.Contain("clock").And.Contain("Windows time settings"));
+        Assert.That(engine.Status.LastError, Does.Not.Contain("air again"));
+        Assert.That(outbox.Count, Is.EqualTo(1));
+    }
+
+    [Test]
+    public async Task CorrectedClock_SendsAndSaysHowFarOffTheClockIs() {
+        var engine = CreateEngine();
+        engine.Enqueue(OutboxTests.Event("e1"));
+        transport.NextResponses.Enqueue(new ApiResult(200, "{}") { ClockCorrection = TimeSpan.FromMinutes(-7.2) });
+
+        Assert.That(await engine.FlushOnceAsync(CancellationToken.None), Is.EqualTo(FlushOutcome.Sent));
+        Assert.That(engine.Status.State, Is.EqualTo(SyncState.Online));
+        Assert.That(engine.Status.LastError, Is.EqualTo("Your PC's clock is 7 minutes off. Night Manager corrected for it, but please fix the Windows time settings."));
+        Assert.That(SyncEngine.ClockMessage(TimeSpan.FromSeconds(20)), Is.Null); // a few seconds isn't "off"
+    }
+
+    [Test]
     public async Task BadRequest_DropsBatchSoQueueNeverWedges() {
         var engine = CreateEngine();
         engine.Enqueue(OutboxTests.Event("poison"));
@@ -126,6 +164,37 @@ public class SyncEngineTests {
 
         Assert.That(await engine.FlushOnceAsync(CancellationToken.None), Is.EqualTo(FlushOutcome.Rejected));
         Assert.That(outbox.Count, Is.Zero);
+    }
+
+    [Test]
+    public async Task Zoom_pictures_go_each_to_its_own_link_and_only_those_the_server_granted() {
+        var engine = CreateEngine();
+        var pictures = new[] {
+            new NightManager.Core.Analysis.ZoomPicture("overview", 0, 0, 0, 1600, 1069, [9, 9, 9, 9]),
+            new NightManager.Core.Analysis.ZoomPicture("0-3-2", 0, 3, 2, 512, 512, [1, 1, 1]),
+            new NightManager.Core.Analysis.ZoomPicture("0-4-2", 0, 4, 2, 512, 512, [2, 2]),
+        };
+        var (item, blob) = NightManager.Core.Analysis.ZoomPack.Build("z1", time.GetUtcNow(), "req1", "f1", null, new NightManager.Core.Analysis.ZoomGrid(6248, 4176), "s-f1", pictures);
+        engine.Enqueue(item, blob);
+        // The server granted the overview and one tile (the day's cap took the other), named a tile the item doesn't
+        // have, and a link for an item that isn't in this batch: only the two real ones are sent, once each.
+        transport.NextResponses.Enqueue(new ApiResult(200, NmJson.Serialize(new IngestResponse {
+            Uploads = [
+                new BlobUpload { ItemId = "z1#0-4-2", Url = "https://storage.example/zoom/0-4-2" },
+                new BlobUpload { ItemId = "z1#overview", Url = "https://storage.example/zoom/overview" },
+                new BlobUpload { ItemId = "z1#0-9-9", Url = "https://storage.example/zoom/none" },
+                new BlobUpload { ItemId = "other#0-3-2", Url = "https://storage.example/zoom/other" },
+            ]
+        })));
+
+        await engine.FlushOnceAsync(CancellationToken.None);
+
+        Assert.That(transport.Uploads.Select(u => u.Upload.Url), Is.EqualTo(new[] { "https://storage.example/zoom/0-4-2", "https://storage.example/zoom/overview" }));
+        Assert.That(transport.Uploads[0].Bytes, Is.EqualTo(new byte[] { 2, 2 }));
+        Assert.That(transport.Uploads[1].Bytes, Is.EqualTo(new byte[] { 9, 9, 9, 9 }));
+        Assert.That(outbox.Count, Is.Zero);
+        // No cut-out part files are left beside the outbox's own.
+        Assert.That(Directory.GetFiles(root, "*.part", SearchOption.AllDirectories), Is.Empty);
     }
 
     [Test]
@@ -177,7 +246,10 @@ public class SyncEngineTests {
         engine.UpdateSnapshot(new ObservatorySnapshot { Camera = new CameraState { Temperature = -6 } });
         Assert.That(await engine.FlushOnceAsync(CancellationToken.None), Is.EqualTo(FlushOutcome.NothingToSend));
 
-        time.Advance(TimeSpan.FromSeconds(5));
+        // Wobbling readings must not make a check-in every few seconds: a status-only change waits 20 s.
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.That(await engine.FlushOnceAsync(CancellationToken.None), Is.EqualTo(FlushOutcome.NothingToSend));
+        time.Advance(TimeSpan.FromSeconds(10));
         Assert.That(await engine.FlushOnceAsync(CancellationToken.None), Is.EqualTo(FlushOutcome.Sent));
         var snapshot = (SnapshotItem)NmJson.Deserialize<IngestBatch>(transport.Requests.Last().Json)!.Items.Single();
         Assert.That(snapshot.Snapshot.Camera!.Temperature, Is.EqualTo(-6));

@@ -1,6 +1,7 @@
 using System.IO;
 using System.Globalization;
 using NightManager.Core.Contracts;
+using NightManager.Core.Cameras;
 using NightManager.Core.Readiness;
 
 namespace NightManager.Plugin.Runtime {
@@ -78,7 +79,7 @@ namespace NightManager.Plugin.Runtime {
                 return readiness;
             }
             try {
-                var report = ReadinessCheck.Evaluate(Gather(phase));
+                var report = ReadinessCheck.Evaluate(Gather(phase) with { WindowsFindings = WindowsFindings(phase, DateTimeOffset.UtcNow) });
                 readiness = report;
                 // After power-up only problems are worth a notification; before dark the report itself is the point.
                 var worthTelling = notify && (phase != ReadinessPhases.AfterPowerUp || report.Status != ReadinessStatus.Ok);
@@ -125,6 +126,7 @@ namespace NightManager.Plugin.Runtime {
                 : [];
             return new ReadinessInput {
                 SequenceFindings = findings,
+                Readout = ReadoutInput(snapshot, plan),
                 Phase = phase,
                 Now = DateTimeOffset.UtcNow,
                 Connected = ConnectedKinds(),
@@ -142,6 +144,59 @@ namespace NightManager.Plugin.Runtime {
                 SafetyConnected = snapshot?.Safety?.Connected == true,
                 IsSafe = snapshot?.Safety?.IsSafe,
             };
+        }
+
+        /// <summary>
+        /// The camera's readout mode against the user's preferences: tonight's targets and filters from Target Scheduler's
+        /// plan when it can be read, else from the loaded sequence's targets that aren't done yet.
+        /// </summary>
+        private ReadoutCheckInput ReadoutInput(ObservatorySnapshot snapshot, SchedulerPlanItem plan) {
+            var cam = snapshot?.Camera;
+            if (cam is not { Connected: true } || cam.ReadoutModes is not { Count: > 1 }
+                || Settings.BroadbandReadoutMode is null && Settings.NarrowbandReadoutMode is null) {
+                return null;
+            }
+            List<ReadoutPlanTarget> tonight = [];
+            if (plan is { PreviewAvailable: true }) {
+                tonight = plan.Plan.Where(p => !p.Wait && p.End > DateTimeOffset.UtcNow && p.Exposures.Count > 0).OrderBy(p => p.Start)
+                    .Select(p => new ReadoutPlanTarget(p.TargetName, p.Exposures.Select(e => (string)e.Filter).ToList())).ToList();
+            }
+            if (tonight.Count == 0 && SequencerReady()) {
+                try {
+                    tonight = planLoader.Export("", unfinishedOnly: true).Targets
+                        .Select(t => new ReadoutPlanTarget(t.Name, t.Exposures.Select(e => e.Filter).ToList())).ToList();
+                } catch (Exception ex) {
+                    NinaLog.Instance.Debug($"Readout check: the sequence's targets couldn't be read: {ex.Message}");
+                }
+            }
+            return new ReadoutCheckInput {
+                Modes = cam.ReadoutModes,
+                SequenceMode = cam.SequenceReadoutMode,
+                Broadband = Settings.BroadbandReadoutMode,
+                Narrowband = Settings.NarrowbandReadoutMode,
+                Tonight = tonight,
+                HasFilterWheel = snapshot.FilterWheel?.Connected == true,
+                CurrentFilter = snapshot.FilterWheel?.CurrentFilter,
+            };
+        }
+
+        /// <summary>The app's readout-mode preferences for this setup (args broadband, narrowband: mode names; empty clears).</summary>
+        private string SetReadoutModes(RemoteCommand command) {
+            var modes = lastSnapshot?.Camera?.ReadoutModes;
+            string Pick(string key) {
+                var name = command.Args is { } args && args.TryGetValue(key, out var v) ? v?.Trim() : null;
+                if (string.IsNullOrEmpty(name)) return null;
+                if (!ReadoutModes.HasChoice(modes)) return name;
+                var index = ReadoutModes.IndexOf(modes, name)
+                    ?? throw new InvalidOperationException($"The camera has no readout mode \"{name}\" for {key}. It reports: {string.Join(", ", modes)}.");
+                return modes[index];
+            }
+            var broadband = Pick("broadband");
+            var narrowband = Pick("narrowband");
+            ApplySettingsAsync(Settings with { BroadbandReadoutMode = broadband, NarrowbandReadoutMode = narrowband }).GetAwaiter().GetResult();
+            PushSnapshot();
+            var parts = new[] { broadband is null ? null : $"broadband {broadband}", narrowband is null ? null : $"narrowband {narrowband}" }.Where(p => p is not null).ToList();
+            return parts.Count == 0 ? "Readout preferences cleared." : $"Readout preferences saved: {string.Join(", ", parts)}. The readiness check compares them with NINA's mode.";
         }
 
         private IReadOnlySet<string> ConnectedKinds() {

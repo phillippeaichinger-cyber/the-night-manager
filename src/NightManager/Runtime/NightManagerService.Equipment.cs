@@ -19,6 +19,7 @@ namespace NightManager.Plugin.Runtime {
                 var cameraInfo = camera.GetInfo();
                 var focuserInfo = focuser.GetInfo();
                 var wheelInfo = filterWheel.GetInfo();
+                var mountInfo = telescope.GetInfo();
                 var filters = profile.FilterWheelSettings.FilterWheelFilters?.Select(f => f.Name).Where(n => !string.IsNullOrWhiteSpace(n)).Take(20).ToList();
                 return new EquipmentInfo {
                     TelescopeName = Trim(scope.Name),
@@ -34,6 +35,7 @@ namespace NightManager.Plugin.Runtime {
                     // Only known once something is connected: a one-shot-colour rig has a camera and no wheel.
                     HasFilterWheel = wheelInfo?.Connected == true ? true : cameraInfo?.Connected == true ? false : null,
                     Filters = filters is { Count: > 0 } ? filters : null,
+                    MountName = mountInfo?.Connected == true ? Trim(mountInfo.Name) : null,
                 };
             } catch (Exception ex) {
                 NINA.Core.Utility.Logger.Debug($"Night Manager: equipment not read: {ex.Message}");

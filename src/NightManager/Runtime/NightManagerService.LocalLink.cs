@@ -30,7 +30,8 @@ namespace NightManager.Plugin.Runtime {
         private int localKeyEpoch;
         private IReadOnlyList<LocalAddress> localAddresses = [];
         private Timer localLiveTimer;
-        private readonly LiveTelemetry localTelemetry = new();
+        /// <summary>The Local link's sender, with its own telemetry state (see <see cref="LivePublisher"/>).</summary>
+        private LivePublisher localPublisher;
         private int localClientsSeen;
         private int localPublishing;
         private string localFrameSent;
@@ -46,9 +47,9 @@ namespace NightManager.Plugin.Runtime {
 
         /// <summary>For the options page: what the local link is doing.</summary>
         public string LocalLinkStatus =>
-            Installation.RemoteObservatory ? "Off: this is a remote observatory, so everything goes through the server."
-            : localLink is null ? "Off (no home network found on this PC)."
-            : $"On: phones on this PC's home network connect directly (port {localLink.Port}). {localLink.LiveClients} watching now.";
+            Installation.RemoteObservatory ? "Link off: everything goes through the server."
+            : localLink is null ? "Link off: no home network found."
+            : $"Link on (port {localLink.Port}), {localLink.LiveClients} watching.";
 
         private string LocalLinkPath => Path.Combine(RootDirectory, "local-link.bin");
 
@@ -70,6 +71,7 @@ namespace NightManager.Plugin.Runtime {
                     return;
                 }
                 localLink = server;
+                localPublisher = new LivePublisher(server) { KeepAlive = LiveKeepAlive, History = RecentGuiding, Dithers = RecentDithers, Extras = LocalExtras };
                 localLiveTimer = new Timer(_ => PublishLocalLive(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
                 NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
             } catch (Exception ex) {
@@ -84,6 +86,7 @@ namespace NightManager.Plugin.Runtime {
             localLiveTimer = null;
             localLink?.Dispose();
             localLink = null;
+            localPublisher = null;
             lock (localFramesGate) {
                 localFrames.Clear();
                 localPreview = null;
@@ -98,6 +101,15 @@ namespace NightManager.Plugin.Runtime {
                 StartLocalLink();
                 sync?.Wake(); // tell the server the new addresses
             }, null, TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+        }
+
+        /// <summary>PC-wide: a slow or metered connection sends live updates every 5 s.</summary>
+        public void SetLowBandwidth(bool low) {
+            var current = InstallationSettings.Load(InstallationSettingsPath);
+            var merged = (current with { LowBandwidth = low }).Normalized();
+            merged.Save(InstallationSettingsPath);
+            Installation = merged;
+            StatusChanged?.Invoke(this, EventArgs.Empty);
         }
 
         /// <summary>PC-wide: a remote observatory switches the local link off on every NINA here.</summary>
@@ -244,36 +256,22 @@ namespace NightManager.Plugin.Runtime {
             CheckLocalKeyEpoch();
             var server = localLink;
             var snapshot = lastSnapshot;
-            if (server is null || snapshot is null || server.LiveClients == 0 || !DataOn(DataFeatures.Live) || Interlocked.Exchange(ref localPublishing, 1) == 1) {
+            var publisher = localPublisher;
+            if (server is null || publisher is null || snapshot is null || server.LiveClients == 0 || !DataOn(DataFeatures.Live) || Interlocked.Exchange(ref localPublishing, 1) == 1) {
                 localClientsSeen = server?.LiveClients ?? 0;
                 return;
             }
             _ = Task.Run(async () => {
                 try {
-                    // A phone just connected: send everything, not just what changed.
-                    if (server.LiveClients > localClientsSeen) {
-                        localTelemetry.Reset();
+                    // A phone just connected: send everything, not just what changed, with the last 15 minutes of guiding.
+                    var joined = server.LiveClients > localClientsSeen;
+                    if (joined) {
+                        publisher.RequestFull();
                         localFrameSent = null;
                         localSnapshotSent = null;
                     }
                     localClientsSeen = server.LiveClients;
-                    var update = localTelemetry.NextUpdate(snapshot, DateTimeOffset.UtcNow, LiveKeepAlive);
-                    // "lf": the newest sub's id, so the phone fetches its preview as soon as it's saved.
-                    if (LatestLocalFrameId is { } frame && frame != localFrameSent) {
-                        update ??= new System.Text.Json.Nodes.JsonObject { ["t"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
-                        update["lf"] = frame;
-                        localFrameSent = frame;
-                    }
-                    // "st": the whole state when it changed (devices, the sequence, the phone's control job), so the
-                    // control sheet keeps working on a dark site with no internet.
-                    if (!ReferenceEquals(snapshot, localSnapshotSent)) {
-                        update ??= new System.Text.Json.Nodes.JsonObject { ["t"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() };
-                        update["st"] = System.Text.Json.JsonSerializer.SerializeToNode(snapshot, LocalJson);
-                        localSnapshotSent = snapshot;
-                    }
-                    if (update is not null) {
-                        await server.PublishAsync(update.ToJsonString()).ConfigureAwait(false);
-                    }
+                    await publisher.PublishAsync(snapshot, DateTimeOffset.UtcNow, CancellationToken.None).ConfigureAwait(false);
                 } catch (Exception ex) {
                     NinaLog.Instance.Debug($"Local live update not sent: {ex.Message}");
                 } finally {
@@ -282,10 +280,28 @@ namespace NightManager.Plugin.Runtime {
             });
         }
 
+        /// <summary>What only the Local link carries, added to each of its updates (or making one when nothing else is due).</summary>
+        private System.Text.Json.Nodes.JsonObject LocalExtras(System.Text.Json.Nodes.JsonObject update, ObservatorySnapshot snapshot, bool full, DateTimeOffset now) {
+            // "lf": the newest sub's id, so the phone fetches its preview as soon as it's saved.
+            if (LatestLocalFrameId is { } frame && frame != localFrameSent) {
+                update ??= new System.Text.Json.Nodes.JsonObject { ["t"] = now.ToUnixTimeMilliseconds() };
+                update["lf"] = frame;
+                localFrameSent = frame;
+            }
+            // "st": the whole state when it changed (devices, the sequence, the phone's control job), so the
+            // control sheet keeps working on a dark site with no internet.
+            if (!ReferenceEquals(snapshot, localSnapshotSent)) {
+                update ??= new System.Text.Json.Nodes.JsonObject { ["t"] = now.ToUnixTimeMilliseconds() };
+                update["st"] = System.Text.Json.JsonSerializer.SerializeToNode(snapshot, LocalJson);
+                localSnapshotSent = snapshot;
+            }
+            return update;
+        }
+
         /// <summary>Guide steps for phones streaming locally.</summary>
         private void AddLocalGuideStep(LiveGuideStep step) {
             if (localLink?.LiveClients > 0 && DataOn(DataFeatures.Guiding)) {
-                localTelemetry.AddGuideStep(step);
+                localPublisher?.AddGuideStep(step);
             }
         }
 
@@ -307,6 +323,8 @@ namespace NightManager.Plugin.Runtime {
                     return service.localPreview;
                 }
             }
+
+            public (string FrameId, byte[] Jpeg)? BestSubFull(string night) => service.LocalBestSubFull(night);
 
             /// <summary>Field mode: the same command path as from the server, so every check applies.</summary>
             public async Task<(bool Ok, string Message)> Command(string type, IReadOnlyDictionary<string, string> args) {

@@ -64,4 +64,79 @@ public class PierCameraTests {
         Assert.That(r.Pixels.Length, Is.EqualTo(w * h * 3));
         Assert.That(r.Pixels[2], Is.GreaterThan(r.Pixels[0])); // red stays redder than blue
     }
+
+    // MARK: Timing around the imaging camera (ZWO pier pictures broke imaging downloads, 7 Nov 2026)
+
+    private static readonly DateTimeOffset T0 = new(2026, 11, 7, 21, 40, 0, TimeSpan.Zero);
+    private static readonly TimeSpan NightBudget = PierTiming.Budget(dark: true, maxNightSeconds: 2);
+
+    [Test]
+    public void Pier_waits_while_the_imaging_camera_downloads() {
+        Assert.That(PierTiming.WaitReason(true, "Download", null, null, T0, NightBudget), Does.Contain("downloading"));
+        Assert.That(PierTiming.WaitReason(true, "Reading", null, null, T0, NightBudget), Does.Contain("downloading"));
+    }
+
+    [Test]
+    public void Pier_waits_when_the_exposure_ends_before_the_picture_would_be_done() {
+        Assert.That(PierTiming.WaitReason(true, "Exposing", T0.AddSeconds(8), null, T0, NightBudget), Does.Contain("about to download"));
+        Assert.That(PierTiming.WaitReason(true, "Exposing", T0.AddSeconds(120), null, T0, NightBudget), Is.Null);
+    }
+
+    [Test]
+    public void Pier_waits_a_minute_after_a_kit_error() {
+        Assert.That(PierTiming.WaitReason(false, null, null, T0.AddSeconds(-20), T0, NightBudget), Does.Contain("equipment problem"));
+        Assert.That(PierTiming.WaitReason(true, "Idle", null, T0.AddSeconds(-90), T0, NightBudget), Is.Null);
+    }
+
+    [Test]
+    public void Pier_goes_when_nothing_is_imaging() {
+        Assert.That(PierTiming.WaitReason(false, null, null, null, T0, NightBudget), Is.Null);
+        Assert.That(PierTiming.WaitReason(true, "Idle", null, null, T0, NightBudget), Is.Null);
+        // A stale end time from an exposure long finished doesn't hold it up.
+        Assert.That(PierTiming.WaitReason(true, "Exposing", T0.AddMinutes(-5), null, T0, NightBudget), Is.Null);
+    }
+
+    [Test]
+    public void Pier_deadline_ends_a_margin_before_the_imaging_exposure() {
+        Assert.That(PierTiming.Deadline(T0.AddSeconds(10), T0, NightBudget), Is.EqualTo(TimeSpan.FromSeconds(4)));
+        Assert.That(PierTiming.Deadline(T0.AddSeconds(15), T0, NightBudget), Is.EqualTo(NightBudget)); // 7 s budget < 9 s left
+        Assert.That(PierTiming.Deadline(T0.AddSeconds(300), T0, NightBudget), Is.EqualTo(NightBudget));
+        Assert.That(PierTiming.Deadline(null, T0, NightBudget), Is.EqualTo(NightBudget));
+    }
+
+    [Test]
+    public void Pier_requests_round_trip_as_json() {
+        var request = new PierCamRequest { Op = "capture", Name = "ZWO ASI120MC", InUse = ["ZWO ASI6200MM Pro"], Dark = true, DeadlineMilliseconds = 9000 };
+        var back = NightManager.Core.Json.NmJson.Deserialize<PierCamRequest>(NightManager.Core.Json.NmJson.Serialize(request))!;
+        Assert.That(back.Name, Is.EqualTo("ZWO ASI120MC"));
+        Assert.That(back.InUse, Is.EqualTo(new[] { "ZWO ASI6200MM Pro" }));
+        Assert.That(back.DeadlineMilliseconds, Is.EqualTo(9000));
+    }
+
+    [Test]
+    public void Pier_camera_only_starts_while_the_imaging_camera_is_idle() {
+        var closed = new PierGuard { CameraOpen = false };
+        Assert.That(PierTiming.WaitReason(true, "Exposing", T0.AddSeconds(150), null, T0, NightBudget, closed), Does.Contain("idle"));
+        Assert.That(PierTiming.WaitReason(true, "Idle", null, null, T0, NightBudget, closed), Is.Null);
+        Assert.That(PierTiming.WaitReason(false, null, null, null, T0, NightBudget, closed), Is.Null);
+        Assert.That(PierTiming.WaitReason(true, "Exposing", T0.AddSeconds(150), null, T0, NightBudget, closed with { CameraOpen = true }), Is.Null);
+    }
+
+    [Test]
+    public void One_pier_picture_per_imaging_exposure() {
+        var end = T0.AddSeconds(150);
+        var guard = new PierGuard { CameraOpen = true, LastPictureDuringExposureEnding = end };
+        Assert.That(PierTiming.WaitReason(true, "Exposing", end, null, T0, NightBudget, guard), Does.Contain("one pier picture"));
+        Assert.That(PierTiming.WaitReason(true, "Exposing", end.AddSeconds(185), null, T0, NightBudget, guard), Is.Null);
+    }
+
+    [Test]
+    public void A_failure_just_after_a_pier_picture_pauses_it_for_the_night() {
+        Assert.That(PierTiming.FailureFollowsPicture(T0, T0.AddSeconds(12)), Is.True);
+        Assert.That(PierTiming.FailureFollowsPicture(T0, T0.AddMinutes(3)), Is.False);
+        Assert.That(PierTiming.FailureFollowsPicture(null, T0), Is.False);
+        var paused = new PierGuard { CameraOpen = true, PausedUntil = T0.AddHours(12) };
+        Assert.That(PierTiming.WaitReason(false, null, null, null, T0.AddHours(3), NightBudget, paused), Does.Contain("paused for tonight"));
+        Assert.That(PierTiming.WaitReason(false, null, null, null, T0.AddHours(13), NightBudget, paused), Is.Null);
+    }
 }

@@ -11,10 +11,27 @@ namespace NightManager.Core.Settings;
 /// credential is stored next to it, encrypted by the host, and is shared by all instances too.
 /// </summary>
 public sealed record InstallationSettings {
-    /// <summary>The public testers' server (Firebase Hosting; a custom domain before public release, PLAN.md M4).</summary>
-    public const string LiveServiceUrl = "https://nightmanager-77ad3.web.app";
-    /// <summary>The developers' dev server: only the dev build of the plugin talks to it.</summary>
-    public const string DevServiceUrl = "https://nightmanager-dev.web.app";
+    /// <summary>
+    /// The live channel's API: every <c>/v2/</c> call of the normal build. Our live router, which leads to our EU servers
+    /// or back to the live Firebase project (ops/cloudflare/router, wrangler.live.toml). From plugin 2.5 (Dec 2026).
+    /// </summary>
+    public const string LiveServiceUrl = "https://api.ninanightagent.com";
+    /// <summary>
+    /// The live project's Firebase Hosting address: the live API's address until December 2026, and what live
+    /// installations from before then have saved. The plugin never builds page links itself (the server sends them).
+    /// </summary>
+    public const string LiveSiteUrl = "https://nightmanager-77ad3.web.app";
+    /// <summary>
+    /// The dev channel's API: every <c>/v2/</c> call of the dev build (check-ins, pairing, commands, the live session,
+    /// upload and download links).
+    /// </summary>
+    public const string DevServiceUrl = "https://dev-api.ninanightagent.com";
+    /// <summary>
+    /// The dev channel's website: the pairing and install pages and the downloads. The plugin never builds these
+    /// links itself (the server sends them: the pairing page, the update's zip), so nothing here calls it. It was
+    /// also the dev API's address until December 2026, and is what dev installations from before then have saved.
+    /// </summary>
+    public const string DevSiteUrl = "https://nightmanager-dev.web.app";
 #if NM_DEV_CHANNEL
     public const string DefaultServiceUrl = DevServiceUrl;
     public const bool IsDevChannel = true;
@@ -42,18 +59,34 @@ public sealed record InstallationSettings {
     /// </summary>
     public bool RemoteObservatory { get; init; }
 
+    /// <summary>A slow or metered connection (satellite, mobile): live updates every 5 s instead of every second.</summary>
+    public bool LowBandwidth { get; init; }
+
+    /// <summary>The observatory owner's support ID, as the server last said: shown in the options even offline.</summary>
+    public string? SupportId { get; init; }
+
+    /// <summary>The newest plugin, as the server last said: the "Version x is out" line in the options.</summary>
+    public Contracts.Release? LatestPlugin { get; init; }
+
+    /// <summary>The last plugin version NINA's notice was shown for: each new one is said once per PC.</summary>
+    public string? AnnouncedPluginVersion { get; init; }
+
     /// <summary>
     /// The server this build talks to. A valid custom address (the emulators on localhost) is kept; the other
     /// channel's server is swapped for this one, so installing the dev plugin moves a PC to the dev server and
     /// installing the normal plugin moves it back. (Each server has its own pairings: pair once on each.)
+    /// The dev channel's old address (its website, <see cref="DevSiteUrl"/>) counts as the dev server: a dev
+    /// installation that saved it moves to <see cref="DevServiceUrl"/> by itself, keeping its pairing (the same
+    /// server answers at both). The same for live: <see cref="LiveSiteUrl"/> counts as the live server.
     /// </summary>
     public static string ChannelServiceUrl(string? url) {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || !(uri.Scheme == Uri.UriSchemeHttps || uri.IsLoopback)) {
             return DefaultServiceUrl;
         }
         var trimmed = url!.TrimEnd('/');
-        var other = IsDevChannel ? LiveServiceUrl : DevServiceUrl;
-        return string.Equals(trimmed, other, StringComparison.OrdinalIgnoreCase) ? DefaultServiceUrl : trimmed;
+        bool Is(string address) => string.Equals(trimmed, address, StringComparison.OrdinalIgnoreCase);
+        var swapped = Is(LiveServiceUrl) || Is(LiveSiteUrl) || Is(DevServiceUrl) || Is(DevSiteUrl);
+        return swapped ? DefaultServiceUrl : trimmed;
     }
 
     public static InstallationSettings Load(string path) => SettingsFile.Load(path, () => new InstallationSettings()).Normalized();
@@ -112,6 +145,13 @@ public static class DataFeatures {
     /// <summary>The loaded sequence and NINA's sequencer catalog, for building plans on the phone.</summary>
     public const string Sequence = "sequence";
     public const string Cameras = "cameras";
+    /// <summary>Flight recordings: the 11 minutes around a failure, sent once per failure.</summary>
+    public const string Recorder = "recorder";
+    /// <summary>
+    /// The research copy of this rig's focus and optics measurements, filed under a random code. A NINA untick only:
+    /// it goes in the check-in's list of what is off, and the server then stops the copy and deletes what it holds.
+    /// </summary>
+    public const string Research = "research";
 }
 
 /// <summary>
@@ -148,14 +188,44 @@ public sealed record RigSettings {
     public bool LiveGuideGraph { get; init; } = true;
     /// <summary>Send Target Scheduler's projects, plan, forecast and history.</summary>
     public bool ShareTargetScheduler { get; init; } = true;
+    /// <summary>
+    /// This rig's focus and optics measurements may be copied into the research data (ticked unless you untick it; a
+    /// settings file from before this switch reads as ticked).
+    /// </summary>
+    public bool ShareResearchData { get; init; } = true;
     /// <summary>Where the calibration library is, if not under NINA's image folder (searched for bias frames and dark flats).</summary>
     public string? CalibrationFolder { get; init; }
     /// <summary>Bandwidth (nm) of each NINA filter, as chosen in the app: labels the sub-length advice and predicts filters not imaged yet.</summary>
     public IReadOnlyDictionary<string, double> FilterBandwidths { get; init; } = new Dictionary<string, double>();
+    /// <summary>The camera readout mode (by name) the user prefers for broadband filters (L, R, G, B, no filter): the readiness check warns when NINA's differs.</summary>
+    public string? BroadbandReadoutMode { get; init; }
+    /// <summary>The same for narrowband filters (Hα, [O III], [S II], dual-band).</summary>
+    public string? NarrowbandReadoutMode { get; init; }
     /// <summary>How far one focuser step moves the focus, in microns (optional): tilt and curvature are then shown in microns too.</summary>
     public double? FocuserStepMicrons { get; init; }
     public GradingSensitivity GradingSensitivity { get; init; } = GradingSensitivity.Normal;
+    /// <summary>The user's hard limits for this setup's subs, as chosen in the app (none by default): a sub over one is rejected.</summary>
+    public GradingLimits GradingLimits { get; init; } = new();
+    /// <summary>A sub during which the guide star was lost is rejected.</summary>
+    public bool GradingLostStar { get; init; } = true;
+    /// <summary>
+    /// The grader's sanity rules (guiding against the image scale, eccentricity). Off until checked against graded subs;
+    /// no tick in NINA yet: set in the rig's settings file.
+    /// </summary>
+    public bool GradingSanityRules { get; init; }
+    /// <summary>
+    /// Per NINA filter (by name): whether a colour camera's subs through it are graded per channel, Hα and [O III].
+    /// Filters not listed are Auto (guessed from the name: NBZ, L-eXtreme, ALP-T, Duo, ...).
+    /// </summary>
+    public IReadOnlyDictionary<string, Analysis.DualBand.DualBandMode> DualBandFilters { get; init; } = new Dictionary<string, Analysis.DualBand.DualBandMode>();
+    /// <summary>No filter wheel: the colour camera has a dual-band filter in front, so every light frame is graded per channel.</summary>
+    public bool FixedDualBandFilter { get; init; }
     public bool WriteCullList { get; init; } = true;
+    /// <summary>
+    /// Where "Move rejected subs" puts them: a folder name or path, relative to each sub's own folder ({night},
+    /// {target} and {filter} are filled in). Empty: a folder called "rejected" beside the subs.
+    /// </summary>
+    public string? RejectedFolderPattern { get; init; }
     public double? GuidingAlertArcsec { get; init; } = 2.0;
     /// <summary>Notify when the camera reaches its cooling set point.</summary>
     public bool NotifyCameraCooled { get; init; } = true;
@@ -168,6 +238,10 @@ public sealed record RigSettings {
 
     /// <summary>The phone may start the Advanced Sequence after loading a plan (off unless you tick it).</summary>
     public bool AllowStartFromApp { get; init; }
+    /// <summary>At sunset, an Advanced Sequence that ran to its end last night is reset, ready to run again (never while one runs).</summary>
+    public bool ResetSequenceAtDusk { get; init; }
+    /// <summary>Saved loop progress is kept for the next night (off: it's only used to continue the same night).</summary>
+    public bool CarryLoopProgress { get; init; }
     public IReadOnlyList<string> AllowedCommands { get; init; } = CommandProcessor.DefaultAllowed.ToList();
     public RigRole Role { get; init; } = RigRole.Main;
     /// <summary>Main rigs: the setup's display name (defaults to the NINA profile name).</summary>
@@ -185,6 +259,7 @@ public sealed record RigSettings {
         if (!LiveGuideGraph) off.Add(DataFeatures.Guiding);
         if (!ShareTargetScheduler) off.Add(DataFeatures.Scheduler);
         if (!AllowPlansFromApp) off.Add(DataFeatures.Sequence);
+        if (!ShareResearchData) off.Add(DataFeatures.Research);
         return off;
     }
 
@@ -201,6 +276,7 @@ public sealed record RigSettings {
         ThumbnailQuality = Math.Clamp(ThumbnailQuality, 50, 95),
         AllowedCommands = (AllowedCommands ?? []).Distinct().ToList(),
         SetupName = string.IsNullOrWhiteSpace(SetupName) ? null : SetupName.Trim(),
+        GradingLimits = (GradingLimits ?? new GradingLimits()).Normalized(),
         MainRigId = Role == RigRole.Linked && !string.IsNullOrWhiteSpace(MainRigId) ? MainRigId : null
     };
 }

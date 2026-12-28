@@ -16,6 +16,14 @@ public sealed record LauncherSettings {
     public IReadOnlyList<string> SequenceFolders { get; init; } = [];
     /// <summary>Seconds between starting each NINA instance (master first). The app's plan can change it.</summary>
     public int DelaySeconds { get; init; } = StartupDefaults.DelaySeconds;
+    /// <summary>
+    /// "Allow restarting NINA from the app" (docs/RESTART-NINA.md): the Launcher stays running, watches NINA and closes
+    /// and reopens one instance when someone asks from the phone. Off by default; ticked at the PC only.
+    /// </summary>
+    public bool AllowRestart { get; init; }
+
+    /// <summary>Whether Windows should run the Launcher at logon: to start NINA, to watch it, or both.</summary>
+    public bool RunsAtLogon => Enabled || AllowRestart;
 
     public LauncherSettings Normalized() => this with {
         NinaPath = NinaPath?.Trim() ?? string.Empty,
@@ -110,6 +118,8 @@ public sealed record LaunchStep {
     public bool RunSequence { get; init; }
     /// <summary>Restarting a sequence after the PC went down mid-night.</summary>
     public bool Resuming { get; init; }
+    /// <summary>Started without "--runsequence": the plugin puts the saved loop progress back, then starts it.</summary>
+    public bool RestoreFirst { get; init; }
     /// <summary>Not started, with the reason ("already running", "profile not on this PC").</summary>
     public string? Skipped { get; init; }
     /// <summary>Something the owner should know (the sequence wasn't started, the file is missing).</summary>

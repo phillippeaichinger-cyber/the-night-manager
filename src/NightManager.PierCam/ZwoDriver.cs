@@ -4,13 +4,14 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace NightManager.Plugin.Runtime {
+namespace NightManager.PierCam {
 
     /// <summary>
-    /// Pier cameras through ZWO's own camera driver (ASICamera2.dll), the copy NINA installs with itself: nothing extra
-    /// to install. Written for this plugin against ZWO's published C interface. Each picture opens the camera, takes
-    /// one short exposure into memory and closes it again, so the camera is only held for a few seconds every few
-    /// minutes. Never used for a camera NINA has connected.
+    /// Pier cameras through ZWO's own camera driver (ASICamera2.dll, the copy NINA installs with itself), loaded in this
+    /// helper process only. Written against ZWO's published C interface. The pier camera is opened once and kept open
+    /// between pictures, and the USB bus is only scanned when the camera isn't open yet (or was lost): a scan or an
+    /// open/close while another ZWO camera is downloading is what upset NINA's imaging camera. Never used for a camera
+    /// NINA has connected.
     /// </summary>
     internal static class ZwoCameras {
         public sealed record Camera(int Index, int Id, string Name, int MaxWidth, int MaxHeight, bool IsColour, int[] Bins);
@@ -25,6 +26,10 @@ namespace NightManager.Plugin.Runtime {
         private static readonly object Gate = new();
         private static Native? native;
         private static string? loadError;
+        /// <summary>Where NINA keeps the driver (passed in by the plugin).</summary>
+        public static string DriverPath { get; set; } = string.Empty;
+        /// <summary>The pier camera held open between pictures.</summary>
+        private static Camera? open;
 
         /// <summary>Every ZWO camera plugged in, except the ones named in <paramref name="inUse"/>.</summary>
         public static IReadOnlyList<Camera> List(IEnumerable<string?> inUse, out string? error) {
@@ -35,35 +40,26 @@ namespace NightManager.Plugin.Runtime {
                 }
                 error = null;
                 var busy = new HashSet<string>(inUse.Where(n => !string.IsNullOrWhiteSpace(n))!, StringComparer.OrdinalIgnoreCase);
-                var cameras = new List<Camera>();
-                var count = api.GetNumOfConnectedCameras();
-                for (var i = 0; i < count; i++) {
-                    if (Describe(api, i) is { } camera && !busy.Contains(camera.Name)) {
-                        cameras.Add(camera);
-                    }
-                }
-                return cameras;
+                var all = Enumerable.Range(0, api.GetNumOfConnectedCameras()).Select(i => Describe(api, i)).OfType<Camera>().ToList();
+                // Two cameras of the same model have the same name: we can't tell which one NINA has, so neither is offered.
+                return all.Where(c => !busy.Contains(c.Name) && all.Count(o => string.Equals(o.Name, c.Name, StringComparison.OrdinalIgnoreCase)) == 1).ToList();
             }
         }
 
         /// <summary>
-        /// One picture: a few quick tries until the brightness is usable (each guided by the last), then the frame.
+        /// One picture: a few quick tries until the brightness is usable (each guided by the last), then the frame. No
+        /// try starts unless it can finish by <paramref name="deadline"/> (the imaging camera's download comes after).
         /// </summary>
         public static Frame Capture(string name, IEnumerable<string?> inUse, int startMicroseconds, bool dark, double maxNightSeconds,
-                                    int? dayGain, int? nightGain, int outputWidth, CancellationToken token) {
+                                    int? dayGain, int? nightGain, int outputWidth, DateTime deadline) {
             lock (Gate) {
                 var api = Load() ?? throw new InvalidOperationException(loadError ?? "ZWO's camera driver isn't available");
                 if (inUse.Any(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase))) {
+                    Close();
                     throw new InvalidOperationException($"{name} is connected in NINA: pick a camera NINA isn't using");
                 }
-                var camera = Enumerable.Range(0, api.GetNumOfConnectedCameras()).Select(i => Describe(api, i))
-                    .FirstOrDefault(c => c is not null && string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
-                    ?? throw new InvalidOperationException($"{name} isn't plugged in (or its USB connection dropped)");
-                if (api.OpenCamera(camera.Id) != 0) {
-                    throw new InvalidOperationException($"{name} is busy: another program (PHD2?) has it open");
-                }
                 try {
-                    Check(api.InitCamera(camera.Id), "start the camera");
+                    var camera = Open(api, name);
                     var (gainMin, gainMax) = GainRange(api, camera.Id);
                     var gain = Math.Clamp(dark ? nightGain ?? (gainMin + gainMax) / 2 : dayGain ?? gainMin, gainMin, gainMax);
                     // Binned 2×2 when that still covers the width wanted: faster, less noise, half the USB traffic.
@@ -75,34 +71,91 @@ namespace NightManager.Plugin.Runtime {
                     // The smallest share of the USB bus: never in the way of the imaging camera's downloads.
                     api.SetControlValue(camera.Id, ControlBandwidth, 40, 0);
                     api.SetControlValue(camera.Id, ControlGain, gain, 0);
-
                     var buffer = new byte[width * height * channels];
                     var microseconds = Math.Clamp(startMicroseconds, PierExposure.Floor(dark), PierExposure.Cap(dark, maxNightSeconds));
                     for (var attempt = 0; ; attempt++) {
-                        token.ThrowIfCancellationRequested();
-                        Expose(api, camera.Id, microseconds, buffer, token);
+                        Expose(api, camera.Id, microseconds, buffer, deadline);
                         var (median, saturated) = PierFrame.Brightness(buffer, width, height, channels);
                         var next = PierExposure.Next(microseconds, median, saturated, dark, maxNightSeconds);
-                        // Good, or no better to be had, or a retry would take long: keep this one.
-                        if (PierExposure.Good(median, saturated) || next == microseconds || attempt >= 3 || next > 2_000_000) {
+                        var nextDone = DateTime.UtcNow + TimeSpan.FromMilliseconds(next / 1000.0) + TimeSpan.FromSeconds(1);
+                        // Good, or no better to be had, or a retry would take long or run past the deadline: keep this one.
+                        if (PierExposure.Good(median, saturated) || next == microseconds || attempt >= 3 || next > 2_000_000 || nextDone > deadline) {
                             return new Frame(buffer, width, height, channels, PierExposure.Good(median, saturated) ? microseconds : next, gain);
                         }
                         microseconds = next;
                     }
-                } finally {
-                    api.CloseCamera(camera.Id);
+                } catch {
+                    Close(); // start clean next time (and let the camera go)
+                    throw;
                 }
             }
         }
 
-        private static void Expose(Native api, int id, int microseconds, byte[] buffer, CancellationToken token) {
+        /// <summary>Starts the pier camera and keeps it open, without an exposure (done while the imaging camera is idle).</summary>
+        public static void Prepare(string name, IEnumerable<string?> inUse) {
+            lock (Gate) {
+                var api = Load() ?? throw new InvalidOperationException(loadError ?? "ZWO's camera driver isn't available");
+                if (inUse.Any(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase))) {
+                    Close();
+                    throw new InvalidOperationException($"{name} is connected in NINA: pick a camera NINA isn't using");
+                }
+                try {
+                    Open(api, name);
+                } catch {
+                    Close();
+                    throw;
+                }
+            }
+        }
+
+        public static bool IsOpen(string name) {
+            lock (Gate) {
+                return open is { } held && string.Equals(held.Name, name, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        /// <summary>The named camera, opened (kept open from the last picture when it's the same one).</summary>
+        private static Camera Open(Native api, string name) {
+            if (open is { } held && string.Equals(held.Name, name, StringComparison.OrdinalIgnoreCase)) {
+                return held;
+            }
+            Close();
+            var matching = Enumerable.Range(0, api.GetNumOfConnectedCameras()).Select(i => Describe(api, i))
+                .Where(c => c is not null && string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (matching.Count > 1) {
+                // Same model twice (say the imaging camera and the pier camera): opening "the" camera could take NINA's.
+                throw new InvalidOperationException($"Two cameras are called {name}: the pier camera can't tell them apart, so it isn't used");
+            }
+            var camera = matching.FirstOrDefault() ?? throw new InvalidOperationException($"{name} isn't plugged in (or its USB connection dropped)");
+            if (api.OpenCamera(camera.Id) != 0) {
+                throw new InvalidOperationException($"{name} is busy: another program (PHD2?) has it open");
+            }
+            if (api.InitCamera(camera.Id) is var code and not 0) {
+                api.CloseCamera(camera.Id);
+                throw new InvalidOperationException($"The camera couldn't start the camera (ZWO error {code})");
+            }
+            open = camera;
+            return camera;
+        }
+
+        /// <summary>Lets the pier camera go (on errors and when the helper exits).</summary>
+        public static void Close() {
+            lock (Gate) {
+                if (open is { } held && native is { } api) {
+                    api.CloseCamera(held.Id);
+                }
+                open = null;
+            }
+        }
+
+        private static void Expose(Native api, int id, int microseconds, byte[] buffer, DateTime deadline) {
             Check(api.SetControlValue(id, ControlExposure, microseconds, 0), "set the exposure");
             Check(api.StartExposure(id, 0), "start the exposure");
-            var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(microseconds / 1000.0) + TimeSpan.FromSeconds(10);
+            var giveUp = DateTime.UtcNow + TimeSpan.FromMilliseconds(microseconds / 1000.0) + TimeSpan.FromSeconds(10);
             while (true) {
-                if (token.IsCancellationRequested) {
+                if (DateTime.UtcNow > deadline + TimeSpan.FromSeconds(5)) {
                     api.StopExposure(id);
-                    token.ThrowIfCancellationRequested();
+                    throw new InvalidOperationException("Stopped: the imaging camera's download was due");
                 }
                 api.GetExpStatus(id, out var status);
                 if (status == ExposureSuccess) {
@@ -111,7 +164,7 @@ namespace NightManager.Plugin.Runtime {
                 if (status == ExposureFailed) {
                     throw new InvalidOperationException("The exposure failed (USB?)");
                 }
-                if (DateTime.UtcNow > deadline) {
+                if (DateTime.UtcNow > giveUp) {
                     api.StopExposure(id);
                     throw new InvalidOperationException("The exposure never finished");
                 }
@@ -173,8 +226,8 @@ namespace NightManager.Plugin.Runtime {
             if (native is not null || loadError is not null) {
                 return native;
             }
-            // NINA keeps it in External\x64\ASI next to NINA.exe (and may already have loaded it: then this is the same copy).
-            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "External", "x64", "ASI", "ASICamera2.dll");
+            // NINA keeps it in External\x64\ASI next to NINA.exe; the plugin passes that path (this process loads its own copy).
+            var path = DriverPath;
             if (!(File.Exists(path) && NativeLibrary.TryLoad(path, out var handle)) && !NativeLibrary.TryLoad("ASICamera2.dll", out handle)) {
                 loadError = "ZWO's camera driver wasn't found in NINA's folder";
                 return null;

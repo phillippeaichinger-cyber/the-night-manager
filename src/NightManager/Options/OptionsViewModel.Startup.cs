@@ -47,6 +47,12 @@ namespace NightManager.Plugin.Options {
         private bool launcherEnabled;
 
         [ObservableProperty]
+        private bool launcherAllowRestart;
+
+        [ObservableProperty]
+        private string restartStatus;
+
+        [ObservableProperty]
         private string launcherNinaPath;
 
         [ObservableProperty]
@@ -86,6 +92,8 @@ namespace NightManager.Plugin.Options {
         private void LoadLauncherSettings() {
             var launcher = service.LauncherSettings;
             LauncherEnabled = launcher.Enabled;
+            LauncherAllowRestart = launcher.AllowRestart;
+            RestartStatus = service.RestartSummary;
             LauncherNinaPath = launcher.NinaPath;
             LauncherProfilesFolder = launcher.ProfilesFolder;
             LauncherSequenceFolders = string.Join("; ", launcher.SequenceFolders);
@@ -93,6 +101,11 @@ namespace NightManager.Plugin.Options {
         }
 
         partial void OnLauncherEnabledChanged(bool value) => ApplyLauncher(s => s with { Enabled = value });
+
+        partial void OnLauncherAllowRestartChanged(bool value) {
+            ApplyLauncher(s => s with { AllowRestart = value });
+            RestartStatus = service.RestartSummary;
+        }
 
         partial void OnLauncherNinaPathChanged(string value) => ApplyLauncher(s => s with { NinaPath = value ?? string.Empty });
 

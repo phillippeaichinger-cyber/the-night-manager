@@ -1,3 +1,4 @@
+using NightManager.Core.Cameras;
 using NightManager.Core.Commands;
 using NightManager.Core.Contracts;
 using NINA.Astrometry;
@@ -36,6 +37,10 @@ namespace NightManager.Plugin.Runtime {
         private DateTimeOffset? lastControlAt;
         private PolarState polarState;
         private PolarListener polarListener;
+        private int? controlStep;
+        private int? controlSteps;
+        private string controlStepName;
+        private IReadOnlyList<DeviceOutcome> lastControlDevices;
 
         private ControlState ControlNow() {
             lock (controlGate) {
@@ -43,7 +48,10 @@ namespace NightManager.Plugin.Runtime {
                 return new ControlState {
                     Action = controlAction, Job = controlJobText, StartedAt = controlStarted,
                     LastAction = lastControlAction, LastResult = lastControlResult, LastFailed = lastControlFailed, LastAt = lastControlAt,
-                    Polar = polarState
+                    Polar = polarState,
+                    Step = controlAction is null ? null : controlStep, Steps = controlAction is null ? null : controlSteps,
+                    StepName = controlAction is null ? null : controlStepName,
+                    LastDevices = lastControlAction is "connect" or "disconnect" ? lastControlDevices : null,
                 };
             }
         }
@@ -78,9 +86,9 @@ namespace NightManager.Plugin.Runtime {
 
                 // ---- devices
                 case "connect":
-                    return Job(action, $"Connecting {ControlDeviceLabel(Device(command))}", t => ConnectAsync(Device(command), true));
+                    return Job(action, $"Connecting {ControlDeviceLabel(Device(command))}", t => ConnectAsync(Device(command), true, t));
                 case "disconnect":
-                    return Job(action, $"Disconnecting {ControlDeviceLabel(Device(command))}", t => ConnectAsync(Device(command), false));
+                    return Job(action, $"Disconnecting {ControlDeviceLabel(Device(command))}", t => ConnectAsync(Device(command), false, t));
 
                 // ---- camera
                 case "camera.cool": {
@@ -100,19 +108,24 @@ namespace NightManager.Plugin.Runtime {
                 case "camera.shot": {
                     var shot = Shot(command);
                     return Job(action, $"Test shot {shot.Label}", async t => {
-                        await TakeShotAsync(shot, t);
-                        return "Test shot taken.";
+                        string used = null;
+                        await WithShotReadout(shot, async () => used = await TakeShotAsync(shot, t));
+                        return "Test shot taken" + ShotModeNote(shot, used) + ".";
                     });
                 }
                 case "camera.loop": {
                     var shot = Shot(command);
                     return Job(action, $"Looping {shot.Label}", async t => {
                         var taken = 0;
-                        while (!t.IsCancellationRequested) {
-                            await TakeShotAsync(shot, t);
-                            taken++;
-                        }
-                        return $"Loop stopped after {taken} shots.";
+                        string used = null;
+                        // One mode for the whole loop: set once, put back when it stops.
+                        await WithShotReadout(shot, async () => {
+                            while (!t.IsCancellationRequested) {
+                                used = await TakeShotAsync(shot, t);
+                                taken++;
+                            }
+                        });
+                        return $"Loop stopped after {taken} shots" + ShotModeNote(shot, used) + ".";
                     });
                 }
                 case "camera.stop":
@@ -183,6 +196,8 @@ namespace NightManager.Plugin.Runtime {
                     await switchHub.SetSwitchValue(index, value, progress, q);
                     return "Switch set.";
                 }
+                case "switch.cycle":
+                    return StartSwitchCycle(command);
 
                 // ---- mount
                 case "mount.unpark":
@@ -256,18 +271,27 @@ namespace NightManager.Plugin.Runtime {
 
                 // ---- the sequence
                 case "sequence.start":
-                    if (!Settings.AllowStartFromApp) {
-                        throw new InvalidOperationException("Starting the sequence from the app is off in NINA (Options → Plugins → The Night Manager).");
-                    }
-                    Application.Current?.Dispatcher.Invoke(() => { _ = sequence.StartAdvancedSequence(true); });
-                    return "Sequence started.";
+                    return StartSequenceFromPhone(EquipmentActions.Arg(command, "file"));
+                case "sequence.reset":
+                    return ResetSequenceFromPhone();
+                case "sequence.skipTarget":
+                    return SkipTargetFromPhone();
+
+                // ---- the site
+                case "horizon.set":
+                    return SetHorizonFromPhone(command);
+                case "sequence.list": {
+                    var files = RefreshSequenceFiles();
+                    PushSnapshot();
+                    return files.Count == 0 ? "No saved sequences in NINA's sequence folder." : files.Count == 1 ? "1 saved sequence." : $"{files.Count} saved sequences.";
+                }
             }
             throw new InvalidOperationException($"Unknown action \"{action}\".");
         }
 
         /// <summary>The device an action needs, when it isn't connected (stops and connecting are exempt).</summary>
         private string NotConnected(string action) {
-            if (action is null || action.EndsWith(".stop", StringComparison.Ordinal) || action is "connect" or "disconnect" or "job.stop" or "sequence.start" or "dome.close") return null;
+            if (action is null || action.EndsWith(".stop", StringComparison.Ordinal) || action is "connect" or "disconnect" or "job.stop" or "sequence.start" or "sequence.list" or "sequence.skipTarget" or "dome.close") return null;
             var prefix = action.Split('.')[0];
             return prefix switch {
                 "camera" when camera.GetInfo()?.Connected != true => "camera",
@@ -296,6 +320,9 @@ namespace NightManager.Plugin.Runtime {
                 controlAction = action;
                 controlJobText = text;
                 controlStarted = DateTimeOffset.UtcNow;
+                controlStep = null;
+                controlSteps = null;
+                controlStepName = null;
             }
             NinaLog.Instance.Info($"[NightManager] From the phone: {text}");
             PushSnapshot();
@@ -318,6 +345,9 @@ namespace NightManager.Plugin.Runtime {
                         controlAction = null;
                         controlJobText = null;
                         controlStarted = null;
+                        controlStep = null;
+                        controlSteps = null;
+                        controlStepName = null;
                     }
                     lastControlAction = action;
                     lastControlResult = result;
@@ -328,6 +358,18 @@ namespace NightManager.Plugin.Runtime {
                 PushSnapshot();
             });
             return $"{text}…";
+        }
+
+        /// <summary>A job of several steps moved on: "Connecting 3 of 6 · Focuser" on the phone.</summary>
+        private void JobStep(string action, int step, int steps, string name, string text) {
+            lock (controlGate) {
+                if (controlAction != action) return;
+                controlStep = step;
+                controlSteps = steps;
+                controlStepName = name;
+                controlJobText = text;
+            }
+            PushSnapshot();
         }
 
         /// <summary>Stops the running job if it's of this kind (or any job for an empty prefix).</summary>
@@ -362,79 +404,188 @@ namespace NightManager.Plugin.Runtime {
             _ => $"the {device}"
         };
 
-        private async Task<string> ConnectAsync(string device, bool connect) {
+        /// <summary>How long one device gets to connect: a driver for something unplugged can hang far longer.</summary>
+        private static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan DisconnectLimit = TimeSpan.FromSeconds(20);
+
+        private static string DeviceName(string id) => id switch {
+            "camera" => "Camera",
+            "filters" => "Filter wheel",
+            "focuser" => "Focuser",
+            "rotator" => "Rotator",
+            "mount" => "Mount",
+            "guider" => "Guider",
+            "flat" => "Flat panel",
+            "dome" => "Dome",
+            "switch" => "Switches",
+            "weather" => "Weather",
+            "safety" => "Safety monitor",
+            _ => id
+        };
+
+        private async Task<string> ConnectAsync(string device, bool connect, CancellationToken token) {
             // NINA's own order for "connect all": the camera first, the safety monitor last.
             // Connected already: left alone (NINA's connect would drop it and connect again, killing an exposure).
-            var order = new (string Id, Func<bool> IsConnected, Func<Task<bool>> Connect, Func<Task> Disconnect)[] {
-                ("camera", () => camera.GetInfo()?.Connected == true, () => camera.Connect(), () => camera.Disconnect()),
-                ("filters", () => filterWheel.GetInfo()?.Connected == true, () => filterWheel.Connect(), () => filterWheel.Disconnect()),
-                ("focuser", () => focuser.GetInfo()?.Connected == true, () => focuser.Connect(), () => focuser.Disconnect()),
-                ("rotator", () => rotator.GetInfo()?.Connected == true, () => rotator.Connect(), () => rotator.Disconnect()),
-                ("mount", () => telescope.GetInfo()?.Connected == true, () => telescope.Connect(), () => telescope.Disconnect()),
-                ("guider", () => guider.GetInfo()?.Connected == true, () => guider.Connect(), () => guider.Disconnect()),
-                ("flat", () => flatDevice.GetInfo()?.Connected == true, () => flatDevice.Connect(), () => flatDevice.Disconnect()),
-                ("dome", () => dome.GetInfo()?.Connected == true, () => dome.Connect(), () => dome.Disconnect()),
-                ("switch", () => switchHub.GetInfo()?.Connected == true, () => switchHub.Connect(), () => switchHub.Disconnect()),
-                ("weather", () => weather.GetInfo()?.Connected == true, () => weather.Connect(), () => weather.Disconnect()),
-                ("safety", () => safety.GetInfo()?.Connected == true, () => safety.Connect(), () => safety.Disconnect()),
+            var p = profiles.ActiveProfile;
+            var order = new (string Id, string? Chosen, Func<bool> IsConnected, Func<Task<bool>> Connect, Func<Task> Disconnect)[] {
+                ("camera", p?.CameraSettings?.Id, () => camera.GetInfo()?.Connected == true, () => camera.Connect(), () => camera.Disconnect()),
+                ("filters", p?.FilterWheelSettings?.Id, () => filterWheel.GetInfo()?.Connected == true, () => filterWheel.Connect(), () => filterWheel.Disconnect()),
+                ("focuser", p?.FocuserSettings?.Id, () => focuser.GetInfo()?.Connected == true, () => focuser.Connect(), () => focuser.Disconnect()),
+                ("rotator", p?.RotatorSettings?.Id, () => rotator.GetInfo()?.Connected == true, () => rotator.Connect(), () => rotator.Disconnect()),
+                ("mount", p?.TelescopeSettings?.Id, () => telescope.GetInfo()?.Connected == true, () => telescope.Connect(), () => telescope.Disconnect()),
+                ("guider", p?.GuiderSettings?.GuiderName, () => guider.GetInfo()?.Connected == true, () => guider.Connect(), () => guider.Disconnect()),
+                ("flat", p?.FlatDeviceSettings?.Id, () => flatDevice.GetInfo()?.Connected == true, () => flatDevice.Connect(), () => flatDevice.Disconnect()),
+                ("dome", p?.DomeSettings?.Id, () => dome.GetInfo()?.Connected == true, () => dome.Connect(), () => dome.Disconnect()),
+                ("switch", p?.SwitchSettings?.Id, () => switchHub.GetInfo()?.Connected == true, () => switchHub.Connect(), () => switchHub.Disconnect()),
+                ("weather", p?.WeatherDataSettings?.Id, () => weather.GetInfo()?.Connected == true, () => weather.Connect(), () => weather.Disconnect()),
+                ("safety", p?.SafetyMonitorSettings?.Id, () => safety.GetInfo()?.Connected == true, () => safety.Connect(), () => safety.Disconnect()),
             };
             var chosen = device == "all" ? order : order.Where(o => o.Id == device).ToArray();
             if (chosen.Length == 0) throw new InvalidOperationException($"Unknown device \"{device}\".");
             if (!connect && device == "all") Array.Reverse(chosen);
-            var failed = new List<string>();
-            var done = new List<string>();
-            foreach (var d in chosen) {
+            var action = connect ? "connect" : "disconnect";
+
+            // What there is to do, up front, so the phone can say "3 of 6". Not every rig has every kind of device:
+            // "all" skips the ones with nothing chosen in the profile.
+            var todo = chosen.Where(d => {
                 try {
-                    if (connect == d.IsConnected()) continue;
-                    // Some drivers never answer when nothing is chosen in the profile or a window pops up on the PC.
+                    return connect != d.IsConnected() && (!connect || device != "all" || IsChosen(d.Chosen));
+                } catch {
+                    return true;
+                }
+            }).ToList();
+            var outcomes = new List<DeviceOutcome>();
+            for (var i = 0; i < todo.Count; i++) {
+                var d = todo[i];
+                if (token.IsCancellationRequested) break;
+                var name = DeviceName(d.Id);
+                JobStep(action, i + 1, todo.Count, name, $"{(connect ? "Connecting" : "Disconnecting")} {i + 1} of {todo.Count} · {name}");
+                string reason = null;
+                try {
                     if (connect) {
-                        if (await d.Connect().WaitAsync(TimeSpan.FromSeconds(45))) done.Add(d.Id); else failed.Add(d.Id);
+                        // A driver for a device that's chosen but unplugged can wait a long time (or for a window on the
+                        // PC): it gets its time limit, then the next device is tried.
+                        if (!await d.Connect().WaitAsync(ConnectLimit, token)) reason = "not found (chosen in the NINA profile, but NINA couldn't connect it: unplugged or switched off?)";
                     } else {
-                        await d.Disconnect().WaitAsync(TimeSpan.FromSeconds(30));
-                        done.Add(d.Id);
+                        await d.Disconnect().WaitAsync(DisconnectLimit, token);
                     }
                 } catch (TimeoutException) {
                     NinaLog.Instance.Warning($"[NightManager] {d.Id} didn't answer within the time limit");
-                    failed.Add(d.Id);
+                    reason = connect
+                        ? $"not found: no answer within {ConnectLimit.TotalSeconds:0} s (unplugged, or a driver window open on the PC?), so NINA moved on"
+                        : $"didn't answer within {DisconnectLimit.TotalSeconds:0} s";
+                } catch (OperationCanceledException) when (token.IsCancellationRequested) {
+                    reason = "stopped";
                 } catch (Exception ex) {
                     NinaLog.Instance.Warning($"[NightManager] {(connect ? "Connecting" : "Disconnecting")} {d.Id}: {ex.Message}");
-                    failed.Add(d.Id);
+                    reason = string.IsNullOrWhiteSpace(ex.Message) ? "NINA refused" : ex.Message.Trim();
                 }
+                outcomes.Add(new DeviceOutcome { Device = d.Id, Name = name, Ok = reason is null, Reason = reason is null ? null : EventText.Clip(reason, 200) });
             }
-            if (failed.Count > 0 && device != "all") throw new InvalidOperationException($"NINA couldn't {(connect ? "connect" : "disconnect")} {ControlDeviceLabel(device)} (none chosen in the profile, or it didn't answer).");
-            if (device != "all") return connect ? (done.Count == 0 ? "Already connected." : "Connected.") : (done.Count == 0 ? "Already disconnected." : "Disconnected.");
-            return connect
-                ? failed.Count == 0 ? (done.Count == 0 ? "Everything was already connected." : $"Connected: {string.Join(", ", done)}.")
-                    : $"Connected: {(done.Count == 0 ? "nothing new" : string.Join(", ", done))}. Not connected: {string.Join(", ", failed)} (none chosen in the profile, or it didn't answer)."
-                : "Disconnected.";
+            lock (controlGate) {
+                lastControlDevices = outcomes;
+            }
+
+            var failed = outcomes.Where(o => !o.Ok).ToList();
+            if (device != "all") {
+                if (failed.Count > 0) throw new InvalidOperationException($"NINA couldn't {action} {ControlDeviceLabel(device)}: {failed[0].Reason}.");
+                return connect ? (outcomes.Count == 0 ? "Already connected." : "Connected.") : (outcomes.Count == 0 ? "Already disconnected." : "Disconnected.");
+            }
+            if (outcomes.Count == 0) return connect ? "Everything was already connected." : "Everything was already disconnected.";
+            var done = outcomes.Count - failed.Count;
+            var head = connect ? $"Connected {done} of {outcomes.Count}." : $"Disconnected {done} of {outcomes.Count}.";
+            if (token.IsCancellationRequested) head += " Stopped.";
+            // Anything left unconnected makes the job a failure, so the phone says so (and which, and why).
+            return failed.Count == 0 ? head : throw new InvalidOperationException($"{head} {string.Join(" ", failed.Select(f => $"{f.Name}: {f.Reason}."))}");
         }
+
+        /// <summary>A device is chosen in NINA's profile (an empty choice is "No_Device", or "No_Guider" for the guider).</summary>
+        private static bool IsChosen(string? id) =>
+            !string.IsNullOrWhiteSpace(id) && !id.StartsWith("No_", StringComparison.OrdinalIgnoreCase);
 
         // MARK: Camera
 
-        private sealed record ShotSettings(double Seconds, FilterInfo Filter, short Bin, int? Gain, string Label);
+        private sealed record ShotSettings(double Seconds, FilterInfo Filter, short Bin, int? Gain, int? Offset, ShotReadout Readout, string Label);
 
+        /// <summary>
+        /// The shot the phone asked for, checked against what this camera reports: its own readout modes (any make),
+        /// its gain and offset range, its binning. Nothing here assumes a particular camera.
+        /// </summary>
         private ShotSettings Shot(RemoteCommand command) {
+            var info = camera.GetInfo();
             var seconds = Math.Clamp(EquipmentActions.Number(command, "seconds") ?? 5, 0.001, 3600);
             var filterName = EquipmentActions.Arg(command, "filter");
             var filter = filterName is null ? null : Filter(filterName) ?? throw new InvalidOperationException($"NINA's filter wheel has no filter \"{filterName}\".");
-            var bin = (short)Math.Clamp(EquipmentActions.Number(command, "bin") ?? 1, 1, 4);
-            var gain = EquipmentActions.Number(command, "gain") is double g ? (int?)g : null;
-            var label = $"{seconds:0.###} s" + (filter is null ? "" : $", {filter.Name}") + (bin > 1 ? $", bin {bin}" : "");
-            return new ShotSettings(seconds, filter, bin, gain, label);
+            var maxBin = info?.BinningModes is { Count: > 0 } bins ? Math.Max(1, bins.Max(b => (int)b.X)) : 4;
+            var bin = (short)Math.Clamp(EquipmentActions.Number(command, "bin") ?? 1, 1, maxBin);
+            var gain = ShotLimits.Within(EquipmentActions.Number(command, "gain"), info?.CanSetGain ?? false, info?.GainMin ?? 0, info?.GainMax ?? 0, "gain");
+            var offset = ShotLimits.Within(EquipmentActions.Number(command, "offset"), info?.CanSetOffset ?? false, info?.OffsetMin ?? 0, info?.OffsetMax ?? 0, "offset");
+            var modes = ReadoutModes.List(info?.ReadoutModes);
+            var readout = ShotReadout.Plan(modes, EquipmentActions.Arg(command, "readoutMode"), SnapshotReadoutSetting() ?? info?.ReadoutModeForSnapImages ?? 0);
+            var label = $"{seconds:0.###} s" + (filter is null ? "" : $", {filter.Name}") + (bin > 1 ? $", bin {bin}" : "")
+                + (gain is int g ? $", gain {g}" : "") + (offset is int o ? $", offset {o}" : "") + (readout.Name is { } mode ? $", {mode}" : "");
+            return new ShotSettings(seconds, filter, bin, gain, offset, readout, label);
+        }
+
+        /// <summary>NINA's "readout mode for snapshots" (Equipment → Camera), kept in the profile's camera settings.</summary>
+        private int? SnapshotReadoutSetting() {
+            try {
+                return profiles.ActiveProfile?.CameraSettings is { } settings ? settings.ReadoutModeForSnapImages : null;
+            } catch (Exception) {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Runs the shot (or loop) with NINA's snapshot readout mode set to the one asked for, then puts the old setting
+        /// back, even when the shot fails or is stopped. Shots never run while a sequence runs (EquipmentActions), so the
+        /// sequence's own readout mode is never touched.
+        /// </summary>
+        private async Task WithShotReadout(ShotSettings shot, Func<Task> run) {
+            var settings = shot.Readout.Set is null ? null : profiles.ActiveProfile?.CameraSettings;
+            if (settings is not null) {
+                settings.ReadoutModeForSnapImages = shot.Readout.Set!.Value;
+                NinaLog.Instance.Info($"Test shot: snapshot readout mode {shot.Readout.Name} (was {shot.Readout.Restore})");
+            }
+            try {
+                await run();
+            } finally {
+                if (settings is not null && shot.Readout.Restore is short before) {
+                    try {
+                        settings.ReadoutModeForSnapImages = before;
+                    } catch (Exception ex) {
+                        NinaLog.Instance.Warning($"Couldn't put NINA's snapshot readout mode back: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        /// <summary>", in High Gain", or a warning when NINA's picture says it was taken in another mode.</summary>
+        private static string ShotModeNote(ShotSettings shot, string used) {
+            if (shot.Readout.Name is not { } wanted) return "";
+            if (string.IsNullOrWhiteSpace(used) || string.Equals(used, wanted, StringComparison.OrdinalIgnoreCase)) return $", in {wanted}";
+            return $", but NINA took it in {used}, not {wanted}";
         }
 
         /// <summary>
         /// A snapshot as NINA's Imaging tab takes one with "save" ticked: it lands in NINA's image view and is saved,
-        /// so the usual path sends it to the phone (graded, with its thumbnail) and to the home Wi-Fi link.
+        /// so the usual path sends it to the phone (graded, with its thumbnail) and to the home Wi-Fi link. Returns the
+        /// readout mode NINA wrote into the picture's own details, when it says.
         /// </summary>
-        private async Task TakeShotAsync(ShotSettings shot, CancellationToken token) {
+        private async Task<string> TakeShotAsync(ShotSettings shot, CancellationToken token) {
             var progress = new Progress<ApplicationStatus>();
             var capture = new CaptureSequence(shot.Seconds, CaptureSequence.ImageTypes.SNAPSHOT, shot.Filter, new BinningMode(shot.Bin, shot.Bin), 1);
             if (shot.Gain is int gain) capture.Gain = gain;
+            if (shot.Offset is int offset) capture.Offset = offset;
             var exposure = await imaging.CaptureImage(capture, token, progress);
             var data = await exposure.ToImageData(progress, token);
             var prepared = imaging.PrepareImage(data, new PrepareImageParameters(true, true), token);
             await imageSave.Enqueue(data, prepared, progress, token);
+            try {
+                return data?.MetaData?.Camera?.ReadoutModeName;
+            } catch (Exception) {
+                return null;
+            }
         }
 
         private FilterInfo Filter(string name) =>
@@ -484,6 +635,13 @@ namespace NightManager.Plugin.Runtime {
             }
             PushSnapshot();
         }
+
+        /// <summary>
+        /// Every polar alignment run's own figures, whoever started it (NINA or the phone): its first reading goes out as
+        /// the "polar.measured" event, first and last ride with the night's totals (NightManagerService.Fleet.cs hears
+        /// the messages; this only keeps them).
+        /// </summary>
+        private readonly NightManager.Core.Analysis.PolarAlignmentLog polarLog = new();
 
         private Task PublishPolar(string topic) => messageBroker.Publish(new NmMessage(topic, new { }));
 

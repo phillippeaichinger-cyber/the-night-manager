@@ -20,7 +20,7 @@ public class SettingsTests {
     private const string LegacyCombinedSettings = """
         {
           "schemaVersion": 1,
-          "serviceUrl": "https://api.ninanightagent.com",
+          "serviceUrl": "https://custom.example.org",
           "installationId": "3666a23494e44a63a19eae4626d543f2",
           "enabled": true,
           "uploadThumbnails": true,
@@ -42,7 +42,7 @@ public class SettingsTests {
         var installation = InstallationSettings.Load(path);
 
         Assert.That(installation.InstallationId, Is.EqualTo("3666a23494e44a63a19eae4626d543f2"));
-        Assert.That(installation.ServiceUrl, Is.EqualTo("https://api.ninanightagent.com"));
+        Assert.That(installation.ServiceUrl, Is.EqualTo("https://custom.example.org"));
     }
 
     [Test]
@@ -101,5 +101,45 @@ public class SettingsTests {
         var path = Path.Combine(root, "rig.json");
         File.WriteAllText(path, """{ "schemaVersion": 1, "uploadThumbnails": true }""");
         Assert.That(RigSettings.Load(path).DataOff(), Is.Empty);
+    }
+
+    [Test]
+    public void Research_Sharing_Is_Ticked_By_Default_And_Unticking_It_Says_Research() {
+        Assert.That(new RigSettings().ShareResearchData, Is.True);
+        Assert.That(new RigSettings().DataOff(), Does.Not.Contain("research"));
+        // Unticked: the check-in's list holds the server's word for it, and nothing else changes.
+        Assert.That(DataFeatures.Research, Is.EqualTo("research"));
+        Assert.That(new RigSettings { ShareResearchData = false }.DataOff(), Is.EqualTo(new[] { "research" }));
+        // Measuring the optics is its own switch: neither one moves the other.
+        Assert.That(new RigSettings { OpticsAnalysis = false }.DataOff(), Is.EqualTo(new[] { DataFeatures.Optics }));
+        Assert.That(new RigSettings { ShareResearchData = false }.OpticsAnalysis, Is.True);
+    }
+
+    [Test]
+    public void The_Research_Untick_Is_Kept_When_Saved_And_Loaded() {
+        var path = Path.Combine(root, "rig.json");
+        new RigSettings { ShareResearchData = false }.Save(path);
+        var loaded = RigSettings.Load(path);
+        Assert.That(loaded.ShareResearchData, Is.False);
+        Assert.That(loaded.DataOff(), Is.EqualTo(new[] { "research" }));
+        (loaded with { ShareResearchData = true }).Save(path);
+        Assert.That(RigSettings.Load(path).ShareResearchData, Is.True);
+        Assert.That(RigSettings.Load(path).DataOff(), Is.Empty);
+    }
+
+    [Test]
+    public void A_Settings_File_From_Before_The_Research_Switch_Reads_As_Ticked() {
+        var path = Path.Combine(root, "rig.json");
+        File.WriteAllText(path, """{ "schemaVersion": 1, "opticsAnalysis": false, "shareTargetScheduler": true }""");
+        var loaded = RigSettings.Load(path);
+        Assert.That(loaded.ShareResearchData, Is.True);
+        Assert.That(loaded.DataOff(), Is.EqualTo(new[] { DataFeatures.Optics }));
+    }
+
+    [Test]
+    public void A_New_Rig_Seeded_From_Older_Settings_Keeps_Their_Research_Untick() {
+        var seed = Path.Combine(root, "seed.json");
+        new RigSettings { ShareResearchData = false }.Save(seed);
+        Assert.That(RigSettings.Load(Path.Combine(root, "new-rig.json"), seed).ShareResearchData, Is.False);
     }
 }

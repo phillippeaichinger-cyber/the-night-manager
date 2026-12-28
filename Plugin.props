@@ -2,14 +2,14 @@
   <!-- This is the single editable source of plugin identity and manifest metadata. -->
   <PropertyGroup>
     <PluginId>565D34C2-73CD-436B-8735-E2E9F98E8AFC</PluginId>
-    <Version Condition="'$(Version)' == ''">2.1.0.0</Version>
+    <Version Condition="'$(Version)' == ''">2.5.5.0</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <Title Condition="'$(NmChannel)' != 'dev'">The Night Manager</Title>
     <Title Condition="'$(NmChannel)' == 'dev'">The Night Manager (dev)</Title>
     <AssemblyTitle>$(Title)</AssemblyTitle>
     <Product>$(Title)</Product>
-    <Copyright>Copyright © 2026 BeyondBackyard</Copyright>
+    <Copyright>Copyright © 2026 Phil Aichinger</Copyright>
     <Company>Phil Aichinger</Company>
     <Authors>Phil Aichinger</Authors>
     <Description>Monitor your NINA observatory from your phone: live telemetry, smart alerts, sub grading and AI night reports.</Description>

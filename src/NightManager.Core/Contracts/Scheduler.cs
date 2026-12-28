@@ -60,6 +60,12 @@ public sealed record SchedulerPlanItem : IngestItem {
 /// <summary>One stretch of tonight's plan: a target with its exposures, or a wait.</summary>
 public sealed record PlanEntry {
     public bool Wait { get; init; }
+    /// <summary>
+    /// What Target Scheduler is doing right now (from its live announcements), not its planner's forecast. Only the
+    /// first entry of tonight's plan can be live; everything after it is TS's preview from the live block's end.
+    /// Null (left out) for forecast stretches.
+    /// </summary>
+    public bool? Live { get; init; }
     public string? TargetId { get; init; }
     public string? TargetName { get; init; }
     public string? ProjectName { get; init; }

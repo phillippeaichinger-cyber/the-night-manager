@@ -8,6 +8,7 @@ using NINA.Sequencer;
 using NINA.Sequencer.Conditions;
 using NINA.Sequencer.Container;
 using NINA.Sequencer.SequenceItem;
+using NINA.Sequencer.SequenceItem.FilterWheel;
 using NINA.Sequencer.Trigger;
 using NINA.Sequencer.Utility;
 using NINA.Sequencer.Validations;
@@ -163,8 +164,18 @@ namespace NightManager.Plugin.Runtime {
                 ErrorBehavior = entity is ISequenceItem withBehavior ? withBehavior.ErrorBehavior.ToString() : null,
                 Error = error,
                 Policy = policy,
+                FilterChangeWithoutWheel = IsFilterChange(entity) && filterWheel.GetInfo()?.Connected != true,
+                // "No_Device" (or nothing) in the profile is a rig without a wheel; anything else is a real wheel.
+                FilterWheelInProfile = IsChosen(profiles.ActiveProfile?.FilterWheelSettings?.Id),
             };
         }
+
+        /// <summary>
+        /// NINA's "Switch Filter", anything built on it, and other plugins' own filter switch (Target Scheduler runs
+        /// one before each exposure). By type, not by name: the name is in NINA's language.
+        /// </summary>
+        private static bool IsFilterChange(ISequenceEntity entity) =>
+            entity is SwitchFilter || entity.GetType().Name.Contains("SwitchFilter", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>The target's name when inside a target block, otherwise the containing block's name.</summary>
         private static string BlockName(ISequenceEntity entity) {

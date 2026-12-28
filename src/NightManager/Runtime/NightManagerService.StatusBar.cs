@@ -48,7 +48,13 @@ namespace NightManager.Plugin.Runtime {
             }
 
             try {
-                var lines = statusBar.Read(statusReader.Read(), DateTimeOffset.UtcNow);
+                var now = DateTimeOffset.UtcNow;
+                bool jobRunning;
+                lock (controlGate) {
+                    jobRunning = controlJob is not null;
+                }
+                // NINA's leftovers ("Connecting" for a connected device, last night's autofocus) aren't shown.
+                var lines = statusBar.Fresh(statusBar.Read(statusReader.Read(), now), now, sequenceState.Running, jobRunning, SequenceSource, SourceConnected);
                 var key = Key(lines);
                 if (key == statusKey) {
                     return;
@@ -68,6 +74,27 @@ namespace NightManager.Plugin.Runtime {
             } finally {
                 Volatile.Write(ref statusPolling, 0);
             }
+        }
+
+        /// <summary>Whether the device a status line's source names is connected (NINA's English names; null otherwise).</summary>
+        private bool? SourceConnected(string source) {
+            var s = source?.ToLowerInvariant() ?? "";
+            try {
+                if (s.Contains("weather")) return weather.GetInfo()?.Connected;
+                if (s.Contains("safety")) return safety.GetInfo()?.Connected;
+                if (s.Contains("camera")) return camera.GetInfo()?.Connected;
+                if (s.Contains("telescope") || s.Contains("mount")) return telescope.GetInfo()?.Connected;
+                if (s.Contains("focuser")) return focuser.GetInfo()?.Connected;
+                if (s.Contains("filter")) return filterWheel.GetInfo()?.Connected;
+                if (s.Contains("rotator")) return rotator.GetInfo()?.Connected;
+                if (s.Contains("guider") || s.Contains("phd")) return guider.GetInfo()?.Connected;
+                if (s.Contains("dome")) return dome.GetInfo()?.Connected;
+                if (s.Contains("flat")) return flatDevice.GetInfo()?.Connected;
+                if (s.Contains("switch")) return switchHub.GetInfo()?.Connected;
+            } catch {
+                // A driver mid-change: unknown.
+            }
+            return null;
         }
 
         private NinaActivity CurrentActivity(CameraState camera) =>

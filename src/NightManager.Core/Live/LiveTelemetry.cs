@@ -16,7 +16,16 @@ public readonly record struct LiveGuideStep(DateTimeOffset At, double Ra, double
 public sealed class LiveTelemetry {
     private readonly ConcurrentQueue<LiveGuideStep> steps = new();
     private readonly Dictionary<string, string> sent = new(StringComparer.Ordinal);
+    /// <summary>What was sent, as <see cref="HasSectionChanges"/> compares it (guiding's per-step numbers left coarse).</summary>
+    private readonly Dictionary<string, string> sentHold = new(StringComparer.Ordinal);
     private DateTimeOffset lastSent = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// The recent finished dithers (<see cref="NightLog.RecentDithers"/>) for the guider section's <c>dz</c>:
+    /// [[fromMs, toMs], ...], oldest first, left out when there are none (or guide data is switched off: null).
+    /// The apps mark them on the live guiding graph; apps that don't know the key ignore it.
+    /// </summary>
+    public Func<DateTimeOffset, IReadOnlyList<(long From, long To)>?>? RecentDithers { get; set; }
 
     /// <summary>Guide steps are buffered between sends (at most 120, about four minutes of guiding).</summary>
     public void AddGuideStep(LiveGuideStep step) {
@@ -25,10 +34,46 @@ public sealed class LiveTelemetry {
         }
     }
 
+    /// <summary>Forget the guide steps not sent yet (guide steps were switched off: they must not go later).</summary>
+    public void DropGuideSteps() {
+        while (steps.TryDequeue(out _)) {
+        }
+    }
+
     /// <summary>Forget what was sent: the next update carries everything (someone new started watching).</summary>
     public void Reset() {
         sent.Clear();
+        sentHold.Clear();
         lastSent = DateTimeOffset.MinValue;
+    }
+
+    /// <summary>
+    /// True when a section differs from what was last sent (guide steps alone don't count). Guiding's RMS moves a
+    /// little with every step and its step count always does, so those only count when the RMS moved by 0.05″ or
+    /// more: otherwise the new RMS rides along with the next batch of steps.
+    /// </summary>
+    public bool HasSectionChanges(ObservatorySnapshot snapshot, DateTimeOffset? now = null) {
+        foreach (var (key, section) in Current(snapshot, now ?? DateTimeOffset.UtcNow)) {
+            if (!sentHold.TryGetValue(key, out var previous) || previous != HoldKey(key, section)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>A section as <see cref="HasSectionChanges"/> compares it: guiding without its step count, RMS to the nearest 0.05.</summary>
+    private static string HoldKey(string key, JsonNode? section) {
+        if (key != "gd" || section is not JsonObject gd) {
+            return section?.ToJsonString() ?? "null";
+        }
+        var coarse = (JsonObject)gd.DeepClone();
+        coarse.Remove("n");
+        foreach (var field in new[] { "rms", "ra", "dec" }) {
+            if (coarse[field] is JsonValue value && value.TryGetValue<double>(out var v)) {
+                coarse[field] = Math.Round(v * 20) / 20;
+            }
+        }
+        return coarse.ToJsonString();
     }
 
     /// <summary>
@@ -37,11 +82,12 @@ public sealed class LiveTelemetry {
     /// </summary>
     public JsonObject? NextUpdate(ObservatorySnapshot snapshot, DateTimeOffset now, TimeSpan keepAlive) {
         var update = new JsonObject();
-        foreach (var (key, section) in Sections(snapshot)) {
+        foreach (var (key, section) in Current(snapshot, now)) {
             var json = section?.ToJsonString() ?? "null";
             if (!sent.TryGetValue(key, out var previous) || previous != json) {
                 update[key] = section;
                 sent[key] = json;
+                sentHold[key] = HoldKey(key, section);
             }
         }
 
@@ -63,7 +109,21 @@ public sealed class LiveTelemetry {
         return update;
     }
 
-    /// <summary>The sections, each a small object (null when the device isn't there).</summary>
+    /// <summary>The sections as they go now: <see cref="Sections"/>, with the recent dithers (<c>dz</c>) in the guider's.</summary>
+    private IEnumerable<(string Key, JsonNode? Section)> Current(ObservatorySnapshot snapshot, DateTimeOffset now) {
+        foreach (var (key, section) in Sections(snapshot)) {
+            if (key == "gd" && section is JsonObject gd && RecentDithers?.Invoke(now) is { Count: > 0 } dithers) {
+                var dz = new JsonArray();
+                foreach (var (from, to) in dithers) {
+                    dz.Add(new JsonArray(from, to));
+                }
+                gd["dz"] = dz;
+            }
+            yield return (key, section);
+        }
+    }
+
+    /// <summary>The sections, each a small object (null when the device isn't there). The guider's <c>dz</c> is added per destination.</summary>
     public static IEnumerable<(string Key, JsonNode? Section)> Sections(ObservatorySnapshot s) {
         yield return ("st", s.Activity is { } a ? Obj(
             ("s", a.State), ("h", a.Headline), ("d", a.Detail), ("u", a.Until?.ToUnixTimeMilliseconds()), ("p", a.Progress),
@@ -79,7 +139,9 @@ public sealed class LiveTelemetry {
             ("pier", m.SideOfPier), ("trk", m.Tracking), ("slew", m.Slewing), ("park", m.AtPark), ("mer", R(m.HoursToMeridian, 3))) : null);
 
         yield return ("gd", s.Guider is { Connected: true } g ? Obj(
-            ("st", g.State), ("rms", R(g.RmsTotal, 2)), ("ra", R(g.RmsRa, 2)), ("dec", R(g.RmsDec, 2)), ("sc", R(g.PixelScale, 3))) : null);
+            ("st", g.State), ("rms", R(g.RmsTotal, 2)), ("ra", R(g.RmsRa, 2)), ("dec", R(g.RmsDec, 2)), ("sc", R(g.PixelScale, 3)),
+            // How NINA shows it: "px" or "arcsec" (rms/ra/dec stay arcseconds), and steps counted / window (last N steps).
+            ("u", g.RmsUnit), ("n", g.RmsSteps), ("w", g.RmsWindow)) : null);
 
         yield return ("foc", s.Focuser is { Connected: true } f ? Obj(
             ("pos", f.Position), ("tmp", R(f.Temperature, 1)), ("mov", f.Moving)) : null);

@@ -18,6 +18,20 @@ public sealed record FailureReport {
     public string? Error { get; init; }
     /// <summary>A "Failures to my phone" trigger in an enclosing block, if any.</summary>
     public FailurePolicy? Policy { get; init; }
+    /// <summary>
+    /// The item is a filter change and no filter wheel is connected. A colour camera without a wheel is still told
+    /// to change filter when Target Scheduler runs it (every exposure there names a filter): NINA fails the
+    /// instruction and carries on, and the frame is fine.
+    /// </summary>
+    public bool FilterChangeWithoutWheel { get; init; }
+    /// <summary>
+    /// A filter wheel is chosen in the NINA profile (connected or not). With none chosen the rig has no wheel and a
+    /// failed filter change means nothing; with one chosen and not connected, something is wrong with a real wheel.
+    /// </summary>
+    public bool FilterWheelInProfile { get; init; }
+
+    /// <summary>NINA stops, or leaves the block, because of this failure: never a failure to keep quiet about.</summary>
+    public bool StopsTheSequence => ErrorBehavior is "AbortOnError" or "SkipInstructionSetOnError" or "SkipToSequenceEndInstructions";
 }
 
 /// <summary>Per-block settings from the "Failures to my phone" trigger.</summary>
@@ -44,6 +58,10 @@ public sealed class FailureWatch {
     private DateTimeOffset? burstUntil;
 
     public static readonly TimeSpan BurstWindow = TimeSpan.FromMinutes(2);
+    /// <summary>Wheel-less filter failures this far apart belong to different nights.</summary>
+    public static readonly TimeSpan NightGap = TimeSpan.FromHours(6);
+    private (DateTimeOffset Last, bool Told)? noWheel;
+    private (DateTimeOffset Last, bool Told)? wheelDown;
 
     public FailureWatch(Func<string>? newId = null) {
         this.newId = newId ?? (() => Guid.NewGuid().ToString("N"));
@@ -61,6 +79,48 @@ public sealed class FailureWatch {
 
     public IReadOnlyList<EventItem> OnFailure(FailureReport report, DateTimeOffset now) {
         lock (gate) {
+            // A filter change that fails because no filter wheel is connected, with the sequence carrying on. Before
+            // this it was a warning on the phone for every frame of a colour camera run by Target Scheduler.
+            var wheelDownFirst = false;
+            if (report.FilterChangeWithoutWheel && !report.StopsTheSequence) {
+                if (!report.FilterWheelInProfile) {
+                    // No wheel in the profile: the rig has none, and nothing went wrong. One line a night for the
+                    // timeline (never a push), so it can be seen that filter changes are being skipped.
+                    attempts.Remove(report.Key);
+                    if (ToldTonight(ref noWheel, now)) {
+                        return [];
+                    }
+                    noWheel = (now, true);
+                    return [new EventItem {
+                        Id = newId(),
+                        Timestamp = now,
+                        Kind = EventKinds.SequenceItemFailed,
+                        Severity = Contracts.Severity.Info,
+                        Title = "Filter changes skipped: no filter wheel in this profile",
+                        Message = "The sequence asks for a filter change, and this NINA profile has no filter wheel. The frames are taken as they are. Not reported again tonight.",
+                        SessionId = SessionId,
+                        Data = new Dictionary<string, object?> {
+                            ["item"] = report.Name,
+                            ["itemKind"] = report.Kind,
+                            ["parent"] = report.Parent,
+                            ["final"] = true,
+                            ["behavior"] = report.ErrorBehavior,
+                            ["error"] = report.Error,
+                            ["notify"] = false,
+                            ["wheelInProfile"] = false,
+                        },
+                    }];
+                }
+                // A wheel is chosen and not connected: a real fault, told once a night. The later ones that night
+                // are not reported, and take no place among the failures held back for the "N more failed" summary.
+                if (ToldTonight(ref wheelDown, now)) {
+                    // An earlier attempt of this item may be waiting for its retry: it is not followed any further.
+                    attempts.Remove(report.Key);
+                    return [];
+                }
+                wheelDownFirst = true;
+            }
+
             var attempt = attempts.TryGetValue(report.Key, out var seen) ? seen + 1 : 1;
             var allowed = Math.Max(1, report.Attempts);
             var final = attempt >= allowed;
@@ -95,7 +155,15 @@ public sealed class FailureWatch {
             var title = final
                 ? $"{report.Name} failed{where}"
                 : $"{report.Name} failed{where}, retrying";
-            var message = string.Join(" ", new[] { Sentence(report.Error), next }.Where(s => !string.IsNullOrEmpty(s)));
+            // The night counts as told only when this one was itself pushed (or the person asked for no push of
+            // it). Held back for the "N more failed" summary it is not: that summary does not say which wheel, and
+            // the server may keep it quiet, so the next failed filter change is the one that tells.
+            var told = wheelDownFirst && final && (notify || !wantsPush);
+            var once = told ? "The filter wheel in this NINA profile is not connected, so filter changes are failing. You won't be told again tonight." : null;
+            var message = string.Join(" ", new[] { Sentence(report.Error), next, once }.Where(s => !string.IsNullOrEmpty(s)));
+            if (told) {
+                wheelDown = (now, true);
+            }
 
             return [new EventItem {
                 Id = newId(),
@@ -115,9 +183,24 @@ public sealed class FailureWatch {
                     ["behavior"] = report.ErrorBehavior,
                     ["error"] = report.Error,
                     ["notify"] = notify,
+                    // Tells the server this is a real wheel that is not connected: it must not take it for a rig
+                    // without one (which it keeps quiet about for plugins older than this).
+                    ["wheelInProfile"] = report.FilterChangeWithoutWheel ? report.FilterWheelInProfile : null,
                 },
             }];
         }
+    }
+
+    /// <summary>
+    /// Has this kind of wheel-less filter failure been told already tonight? Notes this one either way. "Tonight"
+    /// is a run of such failures with no gap of <see cref="NightGap"/>: they come with every frame, so a gap that
+    /// long is the day between two nights. Not cleared by <see cref="Reset"/>: a sequence started again the same
+    /// night does not tell it again.
+    /// </summary>
+    private static bool ToldTonight(ref (DateTimeOffset Last, bool Told)? state, DateTimeOffset now) {
+        var told = state is { } s && now - s.Last < NightGap && s.Told;
+        state = (now, told);
+        return told;
     }
 
     /// <summary>An item that had failed an attempt finished successfully.</summary>

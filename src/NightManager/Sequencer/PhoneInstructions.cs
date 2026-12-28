@@ -46,6 +46,31 @@ namespace NightManager.Plugin.Sequencer {
 
         protected virtual bool ValidateFields(List<string> issues) => true;
 
+        /// <summary>
+        /// Sends a message for the phone and says in NINA what became of it: an error on this instruction when it can't
+        /// reach the app at all (so it isn't lost without a word), a warning when it's queued for later.
+        /// </summary>
+        internal static async Task SendToPhone(string what, string kind, string severity, string title, string message,
+            IReadOnlyDictionary<string, object> data, CancellationToken token) {
+            var runtime = NightManagerRuntime.Current
+                ?? throw new SequenceEntityFailedException($"{what}: The Night Manager isn't running in this NINA (Options → Plugins: is it installed and enabled?). Nothing was sent.");
+            var outcome = await runtime.SendToPhoneAsync(kind, severity, title, message, data, token);
+            if (outcome.Delivered) {
+                NinaLog.Instance.Info($"[NightManager] {what} sent: \"{title}\"");
+                return;
+            }
+            if (outcome.Queued) {
+                NinaLog.Instance.Warning($"[NightManager] {what} queued: {outcome.Problem}");
+                try {
+                    NINA.Core.Utility.Notification.Notification.ShowWarning($"The Night Manager: \"{title}\" is queued ({outcome.Problem}). It goes to your phone when the connection is back.");
+                } catch {
+                    // No NINA window (tests, shutdown).
+                }
+                return;
+            }
+            throw new SequenceEntityFailedException($"{what} couldn't be sent: {outcome.Problem}");
+        }
+
         public override void AfterParentChanged() {
             base.AfterParentChanged();
             Validate();
@@ -264,15 +289,10 @@ namespace NightManager.Plugin.Sequencer {
         [JsonProperty] public string Message { get => message; set { message = value; RaisePropertyChanged(); } }
 
         public override Task Execute(IProgress<ApplicationStatus> progress, CancellationToken token) {
-            var runtime = Runtime;
-            if (runtime is null) {
-                return Task.CompletedTask;
-            }
-            var frameId = runtime.LatestFrameId;
-            runtime.SendEvent(EventKinds.UserImage, Severity.Info, Resolve(Title),
+            var frameId = Runtime?.LatestFrameId;
+            return SendToPhone("Send latest image", EventKinds.UserImage, Severity.Info, Resolve(Title),
                 frameId is null ? "No light frame yet tonight." : Resolve(Message),
-                frameId is null ? null : new Dictionary<string, object> { ["frameId"] = frameId });
-            return Task.CompletedTask;
+                frameId is null ? null : new Dictionary<string, object> { ["frameId"] = frameId }, token);
         }
 
         public override object Clone() => new SendLatestImageInstruction(this);

@@ -35,6 +35,10 @@ public sealed class CommandProcessor {
     private readonly SemaphoreSlim serial = new(1, 1);
     private readonly LinkedList<string> processedOrder = new();
     private readonly HashSet<string> processed = new(StringComparer.Ordinal);
+    /// <summary>Commands taken but not yet answered (id → type), kept on disk next to the processed ids.</summary>
+    private readonly Dictionary<string, string> running = new(StringComparer.Ordinal);
+    /// <summary>Commands that were running when NINA stopped last time: answered once as interrupted.</summary>
+    private readonly List<CommandResultItem> interrupted = [];
 
     public CommandProcessor(
         ICommandExecutor executor,
@@ -50,6 +54,22 @@ public sealed class CommandProcessor {
         this.time = time ?? TimeProvider.System;
         this.log = log ?? NullLog.Instance;
         LoadProcessedIds();
+        LoadInterrupted();
+    }
+
+    /// <summary>Said when NINA stopped while a command ran: whether it finished is unknown, and it is never run again by itself.</summary>
+    public const string InterruptedMessage = "Interrupted: NINA stopped while this was running, so whether it finished is unknown. Check the PC before trying again.";
+
+    /// <summary>
+    /// The answers for commands that were running when NINA stopped (read at start-up), each given out once. The
+    /// service sends them at start; <see cref="ProcessAsync"/> also puts any still waiting first in its answer.
+    /// </summary>
+    public IReadOnlyList<CommandResultItem> TakeInterrupted() {
+        lock (interrupted) {
+            var taken = interrupted.ToList();
+            interrupted.Clear();
+            return taken;
+        }
     }
 
     /// <summary>Mount and dome actions belong to the main rig of a setup; linked optical paths never perform them.</summary>
@@ -57,7 +77,7 @@ public sealed class CommandProcessor {
 
     /// <summary>Command types that are always permitted because they cannot affect the equipment.</summary>
     /// <summary>Syncthing commands are checked by the Syncthing settings ("allow control from the app"), not this list.</summary>
-    public static readonly IReadOnlySet<string> AlwaysAllowed = new HashSet<string>(CommandTypes.PhoneControl.Concat(CommandTypes.Sync).Concat(CommandTypes.Plans)) { CommandTypes.Ping, CommandTypes.ImportHistory, CommandTypes.CheckReadiness, CommandTypes.AdviseExposure, CommandTypes.SetFilterBandwidths, CommandTypes.AdviseFocus };
+    public static readonly IReadOnlySet<string> AlwaysAllowed = new HashSet<string>(CommandTypes.PhoneControl.Concat(CommandTypes.Sync).Concat(CommandTypes.Plans)) { CommandTypes.Ping, CommandTypes.RestartNina, CommandTypes.ImportHistory, CommandTypes.CheckReadiness, CommandTypes.AdviseExposure, CommandTypes.SetFilterBandwidths, CommandTypes.SetReadoutModes, CommandTypes.AdviseFocus, CommandTypes.BestSubFull, CommandTypes.ZoomTiles, CommandTypes.OpticsChanged, CommandTypes.SetGradingLimits };
 
     public static IReadOnlySet<string> DefaultAllowed => new HashSet<string> { CommandTypes.Ping, CommandTypes.AbortSequence };
 
@@ -71,11 +91,29 @@ public sealed class CommandProcessor {
     /// </summary>
     public Func<RemoteCommand, CancellationToken, Task<string>>? EquipmentControl { get; set; }
 
+    /// <summary>
+    /// The owner's plan, for commands the server never saw (field mode: straight from a phone on the PC's Wi-Fi). Gives
+    /// the reason a command is refused, or null. Commands that came through the server were checked there, against the
+    /// plan as it is this minute, and are not checked again. Emergency actions are never refused (Plans.PlanGate).
+    /// </summary>
+    public Func<RemoteCommand, string?>? PlanRefusal { get; set; }
+    /// <summary>"Move rejected subs" (<see cref="CommandTypes.SortRejects"/>): check, move, undo. Runs to the end before it answers.</summary>
+    public Func<RemoteCommand, CancellationToken, Task<string>>? FileSorting { get; set; }
+
     /// <summary>Raised when a ping or command wants the latest state sent immediately.</summary>
     public event EventHandler? SnapshotRequested;
 
-    public async Task<IReadOnlyList<CommandResultItem>> ProcessAsync(IEnumerable<RemoteCommand> commands, CancellationToken token) {
-        var results = new List<CommandResultItem>();
+    /// <summary>
+    /// Runs the commands one at a time and returns every answer. <paramref name="answered"/>, when given, gets each answer
+    /// the moment it exists, BEFORE its command stops counting as running: the service puts it in the on-disk outbox
+    /// there, so a crash later in the same batch can't lose an answer that was already known. (Without it the answers
+    /// only reached the outbox after the whole batch.) Interrupted answers from the last start go to it first.
+    /// </summary>
+    public async Task<IReadOnlyList<CommandResultItem>> ProcessAsync(IEnumerable<RemoteCommand> commands, CancellationToken token, Action<CommandResultItem>? answered = null) {
+        var results = new List<CommandResultItem>(TakeInterrupted());
+        foreach (var result in results) {
+            answered?.Invoke(result);
+        }
 
         await serial.WaitAsync(token).ConfigureAwait(false);
 
@@ -85,7 +123,25 @@ public sealed class CommandProcessor {
                     continue;
                 }
 
-                results.Add(await ExecuteOneAsync(command, token).ConfigureAwait(false));
+                // On disk before it runs: a command can arrive twice (the check-in answer and the hub both deliver it,
+                // and the hub sends it again until it is acknowledged). If NINA stops half-way through one, the copy
+                // that comes after the restart must not run it a second time (a park or a roof close may already have
+                // happened). It is marked as running too, so after a restart it is answered as interrupted rather than
+                // left without an answer.
+                // Running first: a crash between the two writes then leaves it running but not yet processed, and the
+                // next start still answers it as interrupted (LoadInterrupted marks it processed). The other order could
+                // leave it processed but not running: never run, never answered.
+                running[command.Id] = command.Type;
+                SaveRunning();
+                SaveProcessedIds();
+
+                var result = await ExecuteOneAsync(command, token).ConfigureAwait(false);
+                results.Add(result);
+                // Queued before it stops counting as running, so no crash leaves it neither answered nor interrupted.
+                answered?.Invoke(result);
+                // Answered: no longer running. (NINA closing mid-command throws past this and leaves it on disk.)
+                running.Remove(command.Id);
+                SaveRunning();
             }
 
             SaveProcessedIds();
@@ -115,6 +171,10 @@ public sealed class CommandProcessor {
             return Result(command, CommandOutcomes.Rejected, "This remote action is disabled on the observatory PC (NINA → Options → Plugins → The Night Manager).");
         }
 
+        if (PlanRefusal?.Invoke(command) is { } pro) {
+            return Result(command, CommandOutcomes.Rejected, pro);
+        }
+
         if (MountLevel.Contains(command.Type) && !controlsMount()) {
             return Result(command, CommandOutcomes.Rejected, "This rig is a linked optical path; the mount and dome are controlled by its main rig.");
         }
@@ -125,14 +185,18 @@ public sealed class CommandProcessor {
             var message = command.Type switch {
                 CommandTypes.Ping => "Observatory is responding.",
                 _ when CommandTypes.PhoneControl.Contains(command.Type) || CommandTypes.Sync.Contains(command.Type) || CommandTypes.Plans.Contains(command.Type)
-                    || command.Type == CommandTypes.ImportHistory || command.Type == CommandTypes.CheckReadiness
-                    || command.Type == CommandTypes.AdviseExposure || command.Type == CommandTypes.SetFilterBandwidths
-                    || command.Type == CommandTypes.AdviseFocus =>
+                    || command.Type == CommandTypes.ImportHistory || command.Type == CommandTypes.RestartNina || command.Type == CommandTypes.CheckReadiness
+                    || command.Type == CommandTypes.AdviseExposure || command.Type == CommandTypes.SetFilterBandwidths || command.Type == CommandTypes.SetReadoutModes
+                    || command.Type == CommandTypes.AdviseFocus || command.Type == CommandTypes.BestSubFull || command.Type == CommandTypes.OpticsChanged
+                    || command.Type == CommandTypes.SetGradingLimits || command.Type == CommandTypes.ZoomTiles =>
                     PhoneControl is { } handle ? await handle(command, token).ConfigureAwait(false)
                         : throw new InvalidOperationException("The Night Manager isn't ready for this yet."),
                 CommandTypes.Equipment or CommandTypes.Move =>
                     EquipmentControl is { } control ? await control(command, token).ConfigureAwait(false)
                         : throw new InvalidOperationException("Equipment control isn't ready yet. Restart NINA once the plugin has updated."),
+                CommandTypes.SortRejects =>
+                    FileSorting is { } sorting ? await sorting(command, token).ConfigureAwait(false)
+                        : throw new InvalidOperationException("Moving rejected subs isn't ready yet. Restart NINA once the plugin has updated."),
                 CommandTypes.SafeShutdown => await SafeShutdownAsync(token).ConfigureAwait(false),
                 _ => await RunPrimitiveAsync(command.Type, token).ConfigureAwait(false)
             };
@@ -231,7 +295,20 @@ public sealed class CommandProcessor {
         Message = message
     };
 
+    /// <summary>This command id was taken before (it ran, is running, or was refused): a second copy is never run.</summary>
+    public bool Seen(string id) {
+        lock (processed) {
+            return processed.Contains(id);
+        }
+    }
+
     private bool Remember(string id) {
+        lock (processed) {
+            return RememberLocked(id);
+        }
+    }
+
+    private bool RememberLocked(string id) {
         if (!processed.Add(id)) {
             return false;
         }
@@ -256,6 +333,50 @@ public sealed class CommandProcessor {
         }
     }
 
+    private string? RunningPath => processedIdsPath is null ? null : processedIdsPath + ".running";
+
+    private void LoadInterrupted() {
+        if (RunningPath is not { } path || !File.Exists(path)) {
+            return;
+        }
+
+        try {
+            foreach (var line in File.ReadAllLines(path).Where(l => l.Length > 0)) {
+                var parts = line.Split('\t', 2);
+                var (id, type) = (parts[0], parts.Length > 1 ? parts[1] : "unknown");
+                // Still remembered as processed (it was saved before it ran), so a late copy never runs it again.
+                Remember(id);
+                log.Warning($"Night Manager remote command {type} ({id}) was interrupted when NINA stopped; reporting it as outcome unknown");
+                interrupted.Add(new CommandResultItem {
+                    Id = Guid.NewGuid().ToString("N"), Timestamp = time.GetUtcNow(), CommandId = id, CommandType = type,
+                    Outcome = CommandOutcomes.Failed, Message = InterruptedMessage, Interrupted = true
+                });
+            }
+
+            File.Delete(path);
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            log.Warning($"Could not read interrupted commands: {ex.Message}");
+        }
+    }
+
+    private void SaveRunning() {
+        if (RunningPath is not { } path) {
+            return;
+        }
+
+        try {
+            if (running.Count == 0) {
+                File.Delete(path);
+                return;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllLines(path, running.Select(r => $"{r.Key}\t{r.Value}"));
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            log.Warning($"Could not persist running commands: {ex.Message}");
+        }
+    }
+
     private void SaveProcessedIds() {
         if (processedIdsPath is null) {
             return;
@@ -264,7 +385,7 @@ public sealed class CommandProcessor {
         try {
             Directory.CreateDirectory(Path.GetDirectoryName(processedIdsPath)!);
             File.WriteAllLines(processedIdsPath, processedOrder);
-        } catch (IOException ex) {
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
             log.Warning($"Could not persist processed command ids: {ex.Message}");
         }
     }

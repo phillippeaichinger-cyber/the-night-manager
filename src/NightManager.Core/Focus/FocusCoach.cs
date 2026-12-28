@@ -14,7 +14,12 @@ public sealed record FocusRun {
     public double? Hfr { get; init; }
     /// <summary>How far focus can be off (steps) before stars grow 5%, from this run's V-curve.</summary>
     public double? ToleranceSteps { get; init; }
+    /// <summary>The sine of the altitude the telescope pointed at (runs recorded since the altitude term; NINA's own reports have none).</summary>
+    public double? SinAltitude { get; init; }
 }
+
+/// <summary>What the optics say, for the tolerance from night one: the focal ratio and how far one focuser step moves the focus (microns).</summary>
+public sealed record FocusOptics(double? FocalRatio, double? StepMicrons);
 
 /// <summary>Every autofocus run on this rig: imported once from NINA's autofocus reports, then added as runs finish.</summary>
 public sealed class FocusHistory {
@@ -23,7 +28,8 @@ public sealed class FocusHistory {
     public List<FocusRun> Runs { get; init; } = [];
 
     /// <summary>A run from NINA's report; false when it's already known or unusable (no temperature, no result).</summary>
-    public bool Add(AutofocusResult result) {
+    /// <param name="altitude">Where the telescope pointed when the run finished, degrees; null when unknown.</param>
+    public bool Add(AutofocusResult result, double? altitude = null) {
         if (result.Timestamp is not { } at || result.Temperature is not double t || !double.IsFinite(t) || result.Final is not { } final || final.Position <= 0) {
             return false;
         }
@@ -34,6 +40,7 @@ public sealed class FocusHistory {
         Runs.Add(new FocusRun {
             At = unix, Filter = string.IsNullOrWhiteSpace(result.Filter) ? "No filter" : result.Filter!.Trim(), Temperature = Math.Round(t, 2),
             Position = Math.Round(final.Position, 1), Hfr = result.FinalHfr ?? final.Value, ToleranceSteps = Tolerance(result.Points),
+            SinAltitude = altitude is double alt && alt is > 5 and <= 90 ? Math.Round(Math.Sin(alt * Math.PI / 180), 3) : null,
         });
         Runs.Sort((a, b) => a.At.CompareTo(b.At));
         if (Runs.Count > Kept) Runs.RemoveRange(0, Runs.Count - Kept);
@@ -93,8 +100,9 @@ public sealed class FocusHistory {
 
 /// <summary>
 /// The focus coach. Like a wellness ring, it learns first: it needs a week of nights and runs across a real spread of
-/// temperatures before it says anything, and until then it reports what it's still waiting for. Then, from the whole
-/// record: how far focus moves per °C (a robust fit that shrugs off a bad run), each filter's offset, how much cooling
+/// temperatures before it says how focus moves, and until then it reports what it's still waiting for, and, from the
+/// first night, how far focus may be off before it shows (the critical focus zone, from the optics alone). Then, from
+/// the whole record: how far focus moves per °C (<see cref="FocusModel"/>, the one model of it), each filter's offset, how much cooling
 /// it takes before stars swell (from the V-curves), how often that means refocusing on a typical night, and the night
 /// by night trend, so a sudden shift (spacing, a camera moved) stands out from the drift of the seasons.
 /// </summary>
@@ -105,7 +113,28 @@ public static class FocusCoach {
 
     private static string NightOf(long unix) => DateTimeOffset.FromUnixTimeSeconds(unix - 12 * 3600).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-    public static FocusAdviceItem Assess(IReadOnlyList<FocusRun> all, DateTimeOffset now, Func<string> newId) {
+    private static FocusSample Sample(FocusRun r) => new(r.At, r.Temperature, r.Position, r.SinAltitude);
+
+    /// <summary>How many of the rig's own runs a fleet starting value counts as: it fades as the rig's own runs pass that.</summary>
+    public const double TypicalCountsAs = 10;
+
+    /// <summary>
+    /// The fleet's typical slope as a starting value for the one model (<see cref="FocusPrior"/>). It only ever pulls
+    /// the fit; it is never added to the rig's own runs, and the coach's own figures (coefficient, tolerance) stay
+    /// empty while it learns. Fleet medians mix focusers that count in either direction, so the value is used only
+    /// when the rig's own runs do not point the other way (their own line, when one can be fitted, has the same sign).
+    /// </summary>
+    public static FocusPrior? PriorFrom(FleetFocus? typical, IReadOnlyList<FocusSample> own) {
+        if (typical?.StepsPerDegree is not double slope || !double.IsFinite(slope) || Math.Abs(slope) <= 0.01) return null;
+        if (FocusModel.Fit(own) is { } line && Math.Sign(line.Slope) != Math.Sign(slope)) return null;
+        var kit = string.IsNullOrWhiteSpace(typical.Scope) ? "your telescope" : string.IsNullOrWhiteSpace(typical.Focuser) ? typical.Scope : $"{typical.Scope} with {typical.Focuser}";
+        return new FocusPrior(slope, TypicalCountsAs, $"typical for {kit}, from other rigs");
+    }
+
+    /// <param name="typical">What rigs with the same telescope and focuser usually measure (the server's fleet tables): a hint in words while the coach learns, and the model's starting value.</param>
+    /// <param name="optics">The focal ratio and the focuser's step in microns, when known: the tolerance from the optics.</param>
+    /// <param name="prior">A starting slope given directly; otherwise it comes from <paramref name="typical"/>.</param>
+    public static FocusAdviceItem Assess(IReadOnlyList<FocusRun> all, DateTimeOffset now, Func<string> newId, FleetFocus? typical = null, FocusOptics? optics = null, FocusPrior? prior = null) {
         var runs = all.Where(r => now.ToUnixTimeSeconds() - r.At < 400L * 86400).ToList();
         var nights = runs.Select(r => NightOf(r.At)).Distinct().Count();
         var byFilter = runs.GroupBy(r => r.Filter).OrderByDescending(g => g.Count()).ToList();
@@ -120,21 +149,38 @@ public static class FocusCoach {
             Nights = nights, NightsNeeded = NightsNeeded, Runs = runs.Count, MainFilter = main?.Key, MainFilterRuns = mainRuns, RunsNeeded = RunsNeeded,
             TemperatureSpan = Math.Round(span, 1), SpanNeeded = SpanNeeded, Progress = Math.Round(progress, 2),
         };
+        // From the optics alone, so from the first night: how far focus may be off before it shows.
+        double? zone = optics?.FocalRatio is double ratio && ratio > 0 ? Math.Round(FocusModel.CriticalFocusMicrons(ratio), 0) : null;
+        var opticsSteps = FocusModel.ToleranceSteps(optics?.FocalRatio, optics?.StepMicrons);
+        item = item with { CriticalFocusMicrons = zone, OpticsToleranceSteps = opticsSteps is double steps ? Math.Round(steps, 1) : null };
+        var opticsLine = zone is double z
+            ? opticsSteps is double st
+                ? $"At f/{optics!.FocalRatio:0.#} focus can be off by about {Math.Max(1, Math.Round(st)):0} steps either way ({z / 2:0} microns) before stars soften."
+                : $"At f/{optics!.FocalRatio:0.#} focus can be off by about {z / 2:0} microns either way before stars soften. Enter your focuser's step size in the plugin's options to see that in steps."
+            : null;
         if (!ready || main is null) {
-            return item with { Messages = [Waiting(nights, mainRuns, span, main?.Key)] };
+            // While it learns: what telescopes like this one usually do, said to be that. The item's own figures
+            // (coefficient, tolerance) stay empty, so nothing downstream can mistake the fleet's numbers for this rig's.
+            // The same starting value pulls the model's line, which is marked with where it came from.
+            var waiting = Waiting(nights, mainRuns, span, main?.Key);
+            var own = main?.Select(Sample).ToList() ?? [];
+            var start = prior ?? PriorFrom(typical, own);
+            var early = main is not null && start is not null ? FocusModel.Fit(own, prior: start) : null;
+            var said = new List<string> { waiting };
+            if (Typical(typical) is { } hint) said.Add(hint);
+            if (opticsLine is not null) said.Add(opticsLine);
+            return item with { Messages = said, Model = main is null ? null : Summary(early, main.Key, main.ToList(), early is null ? null : start) };
         }
 
-        // Per filter: robust slope (median of pairwise slopes across ≥ 0.5 °C) and the line's position at 0 °C.
+        // Per filter: the model's slope (least squares, one refit without far-out runs) and the line's position at 0 °C.
         var fits = new Dictionary<string, (double Slope, double Intercept, int Runs)>();
         foreach (var group in byFilter) {
             var list = group.ToList();
-            var slopes = new List<double>();
-            for (var i = 0; i < list.Count; i++)
-                for (var j = i + 1; j < list.Count; j++)
-                    if (Math.Abs(list[j].Temperature - list[i].Temperature) >= 0.5)
-                        slopes.Add((list[j].Position - list[i].Position) / (list[j].Temperature - list[i].Temperature));
-            fits[group.Key] = (slopes.Count >= 3 ? Median(slopes) : double.NaN, double.NaN, list.Count);
+            var line = list.Max(r => r.Temperature) - list.Min(r => r.Temperature) >= 0.5 ? FocusModel.Fit(list.Select(Sample).ToList()) : null;
+            fits[group.Key] = (line?.Slope ?? double.NaN, double.NaN, list.Count);
         }
+        // The main filter's model, with altitude where that earns its place on nights it was not fitted to.
+        var model = FocusModel.Choose(main.Select(Sample).ToList(), prior);
         // The coefficient: the main filter's, steadied by the others that have enough runs.
         var coefficient = Median(fits.Where(f => f.Value.Runs >= 5 && double.IsFinite(f.Value.Slope)).Select(f => f.Value.Slope).DefaultIfEmpty(fits[main.Key].Slope));
         foreach (var key in fits.Keys.ToList()) {
@@ -186,11 +232,62 @@ public static class FocusCoach {
             }
         }
 
+        if (opticsLine is not null && messages.Count < 7) {
+            messages.Add(double.IsFinite(tolerance) && opticsSteps is double fromOptics
+                ? $"{opticsLine} Your V-curves say {tolerance:0} steps for stars 5% bigger."
+                : opticsLine);
+        }
+        if (model?.Altitude is double tip && messages.Count < 8) {
+            messages.Add($"Focus also moves with where the telescope points: about {Math.Abs(tip) * 0.5:0} steps between the zenith and 30° up. Refocus after a long slew as well as after cooling.");
+        }
+
         return item with {
+            Model = model is null ? null : Summary(model, main.Key, main.ToList(), prior),
             Coefficient = Math.Round(coefficient, 1), ToleranceSteps = Round(tolerance, 0), RefocusDegrees = refocus,
             TypicalNightDrop = Round(typicalDrop, 1), RunsPerNight = Math.Round(runsPerNight, 1), SuggestedRunsPerNight = suggestedRuns,
             Offsets = offsets, Nightly = nightly, Messages = messages,
         };
+    }
+
+    /// <summary>The model as it is sent: the server stores it as the rig's focus model (docs/FOCUS-MODEL.md).</summary>
+    private static FocusModelSummary Summary(FocusLine? line, string filter, List<FocusRun> runs, FocusPrior? prior) {
+        var newest = runs.MaxBy(r => r.At)!;
+        var samples = runs.Select(Sample).ToList();
+        if (line is null) {
+            return new FocusModelSummary {
+                Filter = filter, Runs = runs.Count, TempMin = Math.Round(runs.Min(r => r.Temperature), 1), TempMax = Math.Round(runs.Max(r => r.Temperature), 1),
+                Last = new FocusModelLast { At = DateTimeOffset.FromUnixTimeSeconds(newest.At), Temperature = newest.Temperature, Position = newest.Position, SinAltitude = newest.SinAltitude },
+            };
+        }
+        var held = line.Altitude is null ? FocusModel.HeldOutError(samples) : FocusModel.HeldOutError(samples.Where(s => s.SinAltitude is not null).ToList(), altitude: true);
+        // With the altitude term the level sent is the line's at the runs' usual altitude, so intercept + slope × temperature
+        // stays a fair prediction for whoever does not know where the telescope points (the server's check of each run).
+        var level = line.Intercept + (line.Altitude is double tip ? tip * samples.Where(s => s.SinAltitude is not null).Select(s => s.SinAltitude!.Value).DefaultIfEmpty(0).Average() : 0);
+        return new FocusModelSummary {
+            Filter = filter, Slope = Math.Round(line.Slope, 2), Intercept = Math.Round(level, 0), ErrorSteps = Math.Round(line.ErrorSteps, 0),
+            R2 = line.R2 is double r2 ? Math.Round(r2, 2) : null, Runs = line.Runs, Outliers = line.Outliers,
+            TempMin = Math.Round(runs.Min(r => r.Temperature), 1), TempMax = Math.Round(runs.Max(r => r.Temperature), 1),
+            Altitude = line.Altitude is double a ? Math.Round(a, 1) : null,
+            HeldOutSteps = held is double h ? Math.Round(h, 0) : null, Prior = prior?.Source,
+            Last = new FocusModelLast { At = DateTimeOffset.FromUnixTimeSeconds(newest.At), Temperature = newest.Temperature, Position = newest.Position, SinAltitude = newest.SinAltitude },
+        };
+    }
+
+    /// <summary>
+    /// The first-week hint from other rigs with the same telescope and focuser, or null when there is none. Always
+    /// says where the numbers come from and that the rig's own replace them.
+    /// </summary>
+    public static string? Typical(FleetFocus? typical) {
+        if (typical is null) return null;
+        var slope = typical.StepsPerDegree is double s && double.IsFinite(s) && Math.Abs(s) > 0.01 ? Math.Abs(s) : (double?)null;
+        var tolerance = typical.ToleranceSteps is double t && double.IsFinite(t) && t > 0 ? t : (double?)null;
+        if (slope is null && tolerance is null) return null;
+        var kit = string.IsNullOrWhiteSpace(typical.Scope) ? "your telescope" : string.IsNullOrWhiteSpace(typical.Focuser) ? typical.Scope : $"{typical.Scope} with {typical.Focuser}";
+        var parts = new List<string>();
+        if (slope is double a) parts.Add($"focus moves about {a:0.#} steps per °C");
+        if (tolerance is double b) parts.Add($"stars start to swell after about {b:0} steps");
+        var refocus = slope is double c && tolerance is double d ? $", so refocus about every {Math.Max(0.3, Math.Floor(d / c * 10) / 10):0.#} °C of cooling" : "";
+        return $"Typical for your scope ({kit}, from other rigs, not measured on yours): {string.Join(" and ", parts)}{refocus}. A first guide only: your own figures replace it once the coach has learnt your focuser.";
     }
 
     private static string Waiting(int nights, int runs, double span, string? filter) {

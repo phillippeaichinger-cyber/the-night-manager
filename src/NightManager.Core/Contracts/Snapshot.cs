@@ -9,6 +9,11 @@ namespace NightManager.Core.Contracts;
 
 /// <summary>Point-in-time state of the whole observatory. Sent coalesced: only the latest one matters.</summary>
 public sealed record ObservatorySnapshot {
+    /// <summary>
+    /// The user's hard grading limits on this setup, as the setGradingLimits command's args (only those set); null
+    /// when none is set. So the app can show what the PC holds.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? GradingLimits { get; init; }
     public CameraState? Camera { get; init; }
     public MountState? Mount { get; init; }
     public GuiderState? Guider { get; init; }
@@ -21,9 +26,13 @@ public sealed record ObservatorySnapshot {
     public FlatDeviceState? FlatDevice { get; init; }
     /// <summary>Power boxes and other switches (the app's power toggles).</summary>
     public SwitchesState? Switches { get; init; }
+    /// <summary>NINA's custom horizon (Options → General → Astrometry), one altitude per degree; null without one.</summary>
+    public HorizonState? Horizon { get; init; }
     /// <summary>What the phone asked the equipment to do and how it's going (docs/CONTROL.md).</summary>
     public ControlState? Control { get; init; }
     public SequenceState? Sequence { get; init; }
+    /// <summary>The running sequence's triggers: armed ones, how close each is to firing, how recent fires went.</summary>
+    public TriggersState? Triggers { get; init; }
     /// <summary>Target Scheduler's live state, when TS is installed and has announced something.</summary>
     public SchedulerState? Scheduler { get; init; }
     /// <summary>The current (or just finished) autofocus run, for the app's live autofocus view.</summary>
@@ -180,6 +189,13 @@ public sealed record PhoneState {
     /// <summary>The sequence reached a Pause point and is holding there.</summary>
     public bool HoldingAtPause { get; init; }
     public bool FinishRequested { get; init; }
+    /// <summary>
+    /// The running sequence has the "Pause from my phone" trigger: Pause holds it after the sub in progress. Null:
+    /// it hasn't, and Pause only acts at the next Pause point (if the sequence has one).
+    /// </summary>
+    public bool? PauseAfterSub { get; init; }
+    /// <summary>A target block is running that "Skip this target" can skip (NINA's own targets; not Target Scheduler's).</summary>
+    public bool? CanSkipTarget { get; init; }
     public IReadOnlyList<PhonePrompt> Prompts { get; init; } = [];
     public IReadOnlyList<PhoneAlarm> Alarms { get; init; } = [];
 }
@@ -218,7 +234,23 @@ public sealed record CameraState {
     public int? Offset { get; init; }
     public int? BinX { get; init; }
     public int? BinY { get; init; }
+    /// <summary>The camera's readout mode now, by name (null when it has only one mode).</summary>
     public string? ReadoutMode { get; init; }
+    /// <summary>Every readout mode the camera's driver reports, in NINA's order (any make: QHY, Moravian, ASCOM…).</summary>
+    public IReadOnlyList<string>? ReadoutModes { get; init; }
+    /// <summary>NINA's "readout mode for snapshots" and "for sequences" (Equipment → Camera), by name; null with one mode.</summary>
+    public string? SnapshotReadoutMode { get; init; }
+    public string? SequenceReadoutMode { get; init; }
+    /// <summary>The user's preferred modes on this setup (chosen in the app; the readiness check compares).</summary>
+    public string? BroadbandReadoutMode { get; init; }
+    public string? NarrowbandReadoutMode { get; init; }
+    /// <summary>The gain and offset the camera accepts, from its driver (null: not settable, or no range given).</summary>
+    public int? GainMin { get; init; }
+    public int? GainMax { get; init; }
+    public int? OffsetMin { get; init; }
+    public int? OffsetMax { get; init; }
+    /// <summary>The largest square binning the camera offers.</summary>
+    public int? MaxBin { get; init; }
     public bool? DewHeaterOn { get; init; }
     public int? BatteryLevel { get; init; }
     /// <summary>While exposing: when this exposure began and when NINA expects it to end (drives live countdowns).</summary>
@@ -255,6 +287,11 @@ public sealed record GuiderState {
     public double? PeakRa { get; init; }
     public double? PeakDec { get; init; }
     public double? PixelScale { get; init; }
+    /// <summary>Steps the RMS covers now, and the window it's computed over (NINA's PHD2 history size).</summary>
+    public int? RmsSteps { get; init; }
+    public int? RmsWindow { get; init; }
+    /// <summary>"px" when NINA shows guiding in pixels (its PHD2 guider scale), else "arcsec". RMS fields stay arcseconds.</summary>
+    public string? RmsUnit { get; init; }
 }
 
 public sealed record FocuserState {
@@ -341,6 +378,23 @@ public sealed record SequenceState {
     /// people who don't use Target Scheduler. Sent while a sequence is loaded, running or not.
     /// </summary>
     public IReadOnlyList<SequenceTarget>? Targets { get; init; }
+    /// <summary>"Allow starting the sequence from the app" is ticked in NINA (the app offers Start sequence).</summary>
+    public bool? StartAllowed { get; init; }
+    /// <summary>The Advanced Sequencer has instructions loaded (something to start).</summary>
+    public bool? Loaded { get; init; }
+    /// <summary>Saved sequence files in NINA's default sequence folder, newest first (the app's Start sequence picker).</summary>
+    public IReadOnlyList<SequenceFile>? Files { get; init; }
+    /// <summary>File changed on disk, resumed progress, resets (see <see cref="SequenceProgressInfo"/>).</summary>
+    public SequenceProgressInfo? Progress { get; init; }
+}
+
+/// <summary>A saved Advanced Sequence in NINA's default sequence folder.</summary>
+public sealed record SequenceFile {
+    /// <summary>The file's name without ".json".</summary>
+    public required string Name { get; init; }
+    /// <summary>Relative to the sequence folder (what sequence.start takes as "file").</summary>
+    public required string Path { get; init; }
+    public DateTimeOffset ModifiedAt { get; init; }
 }
 
 public static class SequenceTargetStatus {
@@ -389,10 +443,15 @@ public sealed record NightState {
 public sealed record SessionSummary {
     public required string Id { get; init; }
     public DateTimeOffset StartedAt { get; init; }
+    /// <summary>Light subs taken tonight (calibration frames are counted apart, in <see cref="Calibration"/>).</summary>
     public int Frames { get; init; }
+    /// <summary>Light subs kept: everything not rejected (graded good or marginal, or not graded yet).</summary>
     public int Accepted { get; init; }
     public int Rejected { get; init; }
+    /// <summary>Usable integration: the kept light subs' exposure time.</summary>
     public double IntegrationSeconds { get; init; }
+    /// <summary>Calibration frames taken tonight by kind ("flat", "dark", "bias", "darkFlat"); null when none.</summary>
+    public IReadOnlyDictionary<string, int>? Calibration { get; init; }
     /// <summary>The latest light frame, for at-a-glance quality (Live Activity, cards).</summary>
     public LastFrame? Last { get; init; }
 }
@@ -442,6 +501,11 @@ public sealed record SwitchesState {
     public bool Connected { get; init; }
     public string? Name { get; init; }
     public IReadOnlyList<SwitchItem> Items { get; init; } = [];
+    /// <summary>
+    /// True when the owner's plan has no Power box ports: <see cref="Items"/> then holds only the ports that are on
+    /// (switching one off is always allowed), no readings. Null otherwise.
+    /// </summary>
+    public bool? Locked { get; init; }
 }
 
 public sealed record SwitchItem {
@@ -453,6 +517,12 @@ public sealed record SwitchItem {
     public double? Min { get; init; }
     public double? Max { get; init; }
     public double? Step { get; init; }
+    /// <summary>boolean (an on/off port), variable (a dew heater's PWM, an adjustable output) or gauge (a reading); see Power.PowerPorts.</summary>
+    public string? Kind { get; init; }
+    /// <summary>A reading's unit as its name suggests (V, A, W, °C, %, Ah, Wh); "%" for a 0–100 port.</summary>
+    public string? Unit { get; init; }
+    /// <summary>What cutting this port's power may break ("This port may power the mount…"), shown before a power-cycle.</summary>
+    public string? Caution { get; init; }
 }
 
 /// <summary>The phone's hands-on control: the job running now, the last outcome, live polar alignment.</summary>
@@ -468,6 +538,25 @@ public sealed record ControlState {
     public bool? LastFailed { get; init; }
     public DateTimeOffset? LastAt { get; init; }
     public PolarState? Polar { get; init; }
+    /// <summary>A job of several steps (connecting every device): the one being worked on now, 1-based.</summary>
+    public int? Step { get; init; }
+    /// <summary>How many steps the job has.</summary>
+    public int? Steps { get; init; }
+    /// <summary>What the current step is about, in words: "Focuser".</summary>
+    public string? StepName { get; init; }
+    /// <summary>How each device of the last connect / disconnect went (failures say why).</summary>
+    public IReadOnlyList<DeviceOutcome>? LastDevices { get; init; }
+}
+
+/// <summary>One device's part in connecting or disconnecting the equipment.</summary>
+public sealed record DeviceOutcome {
+    /// <summary>The id connect takes: camera, filters, focuser, rotator, mount, guider, flat, dome, switch, weather, safety.</summary>
+    public required string Device { get; init; }
+    /// <summary>In words: "Filter wheel".</summary>
+    public required string Name { get; init; }
+    public bool Ok { get; init; }
+    /// <summary>Why it failed, in words ("didn't answer within 30 s", the driver's own message).</summary>
+    public string? Reason { get; init; }
 }
 
 /// <summary>Three Point Polar Alignment, as its messages report it (arcminutes).</summary>
@@ -480,4 +569,10 @@ public sealed record PolarState {
     public double? ToleranceArcmin { get; init; }
     public string? Progress { get; init; }
     public DateTimeOffset? At { get; init; }
+}
+
+/// <summary>The local horizon NINA uses: the file's name and its altitude (degrees) at azimuth 0, 1, … 359.</summary>
+public sealed record HorizonState {
+    public string? Name { get; init; }
+    public IReadOnlyList<double> Alt { get; init; } = [];
 }

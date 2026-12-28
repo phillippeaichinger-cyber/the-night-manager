@@ -106,4 +106,26 @@ public class AutofocusTests {
         Assert.That(done.Final!.Position, Is.EqualTo(4980));
         Assert.That(done.DurationSeconds, Is.EqualTo(60));
     }
+
+    [Test]
+    public void A_light_sub_begun_after_the_start_ends_a_run_whose_finish_never_arrived() {
+        var tracker = new AutofocusTracker();
+        var t0 = DateTimeOffset.Parse("2026-11-30T21:00:00Z");
+        tracker.Start(t0, "Hocus Focus", "L", 3.2, 5000);
+        tracker.FocuserMoved(5100, t0.AddSeconds(20));
+        tracker.FocuserMoved(4990, t0.AddSeconds(90));
+
+        // A sub that began before the run (saved late) doesn't end it.
+        Assert.That(tracker.EndByLightFrame(t0.AddSeconds(-30), t0.AddSeconds(100)), Is.Null);
+        Assert.That(tracker.IsRunning, Is.True);
+
+        var done = tracker.EndByLightFrame(t0.AddMinutes(3), t0.AddMinutes(8));
+        Assert.That(done, Is.Not.Null);
+        Assert.That(tracker.IsRunning, Is.False);
+        Assert.That(done!.Status, Is.EqualTo(AutofocusStatus.Finished));
+        Assert.That(done.Final!.Position, Is.EqualTo(4990));
+        Assert.That(done.DurationSeconds, Is.EqualTo(180));
+        // Nothing running any more: a second sub changes nothing.
+        Assert.That(tracker.EndByLightFrame(t0.AddMinutes(9), t0.AddMinutes(14)), Is.Null);
+    }
 }

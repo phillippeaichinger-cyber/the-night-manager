@@ -304,6 +304,36 @@ namespace NightManager.Plugin.Runtime {
             });
         }
 
+        /// <summary>
+        /// A saved sequence file from the phone's Start sequence: loaded into the Advanced Sequencer as NINA's File → Load
+        /// would, the one it replaces kept as a backup, then started (validation skipped: no dialog may wait on the PC).
+        /// </summary>
+        public string LoadFileAndStart(string path, string name) {
+            if (sequence.IsAdvancedSequenceRunning()) {
+                throw new InvalidOperationException("A sequence is already running.");
+            }
+            return OnUi(() => {
+                ISequenceContainer container;
+                try {
+                    container = new SequenceJsonConverter(Factory()).Deserialize(File.ReadAllText(path));
+                } catch (Exception ex) {
+                    throw new InvalidOperationException($"NINA couldn't read \"{name}\": {ex.Message}");
+                }
+                if (container is not ISequenceRootContainer root) {
+                    throw new InvalidOperationException($"\"{name}\" is a target or a template, not a whole sequence. Pick a sequence saved with File → Save in the Advanced Sequencer.");
+                }
+                string backup = null;
+                try {
+                    backup = Backup();
+                } catch (Exception ex) {
+                    NinaLog.Instance.Debug($"No backup of the loaded sequence: {ex.Message}");
+                }
+                sequence.SetAdvancedSequence(root);
+                _ = sequence.StartAdvancedSequence(true);
+                return $"Loaded \"{name}\" and started it." + (backup is null ? "" : $" The sequence it replaced is saved as {Path.GetFileName(backup)}.");
+            });
+        }
+
         private ISequenceRootContainer BuildRoot(SeqTemplate template) {
             var f = Factory();
             var root = f.GetContainer<SequenceRootContainer>();
@@ -394,15 +424,25 @@ namespace NightManager.Plugin.Runtime {
             for (var i = 2; File.Exists(path); i++) {
                 path = Path.Combine(folder, $"{safe} (from phone{(i > 2 ? $" {i - 1}" : "")}){extension}");
             }
-            sequence.SaveContainer(container, path, CancellationToken.None).GetAwaiter().GetResult();
+            Save(container, path);
             return path;
+        }
+
+        /// <summary>
+        /// NINA's save finishes back on its UI thread, and most callers are on that thread: waiting there freezes NINA
+        /// for good, so the save runs on a pool thread and the wait is bounded.
+        /// </summary>
+        private void Save(ISequenceContainer container, string path) {
+            if (!Task.Run(() => sequence.SaveContainer(container, path, CancellationToken.None)).Wait(TimeSpan.FromSeconds(30))) {
+                throw new TimeoutException($"NINA didn't finish saving {Path.GetFileName(path)}.");
+            }
         }
 
         private string Backup() {
             var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "N.I.N.A", "NightManager backups");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, $"Before phone sequence {DateTime.Now:yyyy-MM-dd HH-mm-ss}.json");
-            sequence.SaveContainer(LoadedRoot(), path, CancellationToken.None).GetAwaiter().GetResult();
+            Save(LoadedRoot(), path);
             return path;
         }
 
@@ -410,6 +450,25 @@ namespace NightManager.Plugin.Runtime {
         /// Every instruction of the loaded sequence (not its triggers or conditions), with its simple settings, for the
         /// readiness check. Null when no Advanced Sequence is loaded.
         /// </summary>
+        /// <summary>Whether the loaded sequence has run to its end: started again, NINA finds nothing to do and finishes at once.</summary>
+        public bool LoadedHasFinished() {
+            try {
+                var steps = LoadedRoot().GetItemsSnapshot().OfType<ISequenceContainer>().SelectMany(area => area.GetItemsSnapshot()).ToList();
+                return steps.Count > 0 && steps.All(s => s.Status is SequenceEntityStatus.FINISHED or SequenceEntityStatus.SKIPPED or SequenceEntityStatus.DISABLED);
+            } catch (Exception) {
+                return false;
+            }
+        }
+
+        /// <summary>Whether the Advanced Sequencer has any instruction loaded (in its start, target or end area).</summary>
+        public bool HasInstructions() {
+            try {
+                return LoadedRoot().GetItemsSnapshot().Any(area => area is ISequenceContainer c ? c.GetItemsSnapshot().Count > 0 : area is not null);
+            } catch (Exception) {
+                return false;
+            }
+        }
+
         public IReadOnlyList<NightManager.Core.Readiness.SequenceStep> Steps() {
             ISequenceRootContainer root;
             try {
@@ -462,7 +521,8 @@ namespace NightManager.Plugin.Runtime {
                 return settings;
         }
 
-        private ISequenceRootContainer LoadedRoot() {
+        /// <summary>The Advanced Sequencer's root; throws until NINA's sequencer is open.</summary>
+        public ISequenceRootContainer LoadedRoot() {
             var first = sequence.GetAllTargetsInAdvancedSequence()?.FirstOrDefault(t => t?.Parent is not null);
             if (first is not null) {
                 return ItemUtility.GetRootContainer(first.Parent);

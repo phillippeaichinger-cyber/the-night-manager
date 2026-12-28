@@ -91,6 +91,52 @@ public sealed record EquipmentInfo {
     /// <summary>False for one-shot-colour rigs: their autofocus runs have no filter, and that's right.</summary>
     public bool? HasFilterWheel { get; init; }
     public IReadOnlyList<string>? Filters { get; init; }
+    /// <summary>The mount as NINA names it, when connected (guiding is compared between rigs with the same mount).</summary>
+    public string? MountName { get; init; }
+}
+
+/// <summary>
+/// What rigs like this one usually measure, from the server's fleet tables (medians over several owners' rigs, never
+/// one rig). Only ever a stand-in until this rig has measured its own, and always said to be one where it is used.
+/// </summary>
+public sealed record FleetStart {
+    public FleetReadNoise? ReadNoise { get; init; }
+    public FleetFocus? Focus { get; init; }
+}
+
+/// <summary>Read noise typical for this camera model, per camera setting (ADU, as the plugin measures it).</summary>
+public sealed record FleetReadNoise {
+    public string? Camera { get; init; }
+    public IReadOnlyList<FleetReadNoiseSetting> Settings { get; init; } = [];
+
+    /// <summary>
+    /// The figure for a setting key ("gain|offset|bin|readout"): same gain and binning, and the same readout mode
+    /// where the table names one. Null when there is none (never a neighbouring gain's).
+    /// </summary>
+    public double? For(string setting) {
+        var p = setting.Split('|');
+        if (p.Length < 3 || !int.TryParse(p[0], out var gain) || !int.TryParse(p[2], out var bin)) return null;
+        var readout = new string((p.Length > 3 ? p[3] : "").ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) ? c : ' ').ToArray());
+        readout = string.Join(' ', readout.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        var same = Settings.Where(s => s.Gain == gain && s.Bin == bin && s.Adu > 0).ToList();
+        var match = same.FirstOrDefault(s => (s.Readout ?? "") == readout) ?? same.FirstOrDefault(s => string.IsNullOrEmpty(s.Readout));
+        return match?.Adu;
+    }
+}
+
+public sealed record FleetReadNoiseSetting {
+    public int Gain { get; init; }
+    public int Bin { get; init; } = 1;
+    public string? Readout { get; init; }
+    public double Adu { get; init; }
+}
+
+/// <summary>Focus shift and tolerance typical for this telescope with this focuser (the focuser's own steps).</summary>
+public sealed record FleetFocus {
+    public string? Scope { get; init; }
+    public string? Focuser { get; init; }
+    public double? StepsPerDegree { get; init; }
+    public double? ToleranceSteps { get; init; }
 }
 
 /// <summary>Response of <c>POST /v2/ingest</c>.</summary>
@@ -112,6 +158,54 @@ public sealed record IngestResponse {
     public IReadOnlyList<string>? DataOff { get; init; }
     /// <summary>Goes up when a member is removed: make a new home Wi-Fi link key. Null: an older backend.</summary>
     public int? LocalLinkEpoch { get; init; }
+    /// <summary>The observatory owner's support ID ("NM-7K3QX9"), for problem reports. Null: an older backend.</summary>
+    public string? SupportId { get; init; }
+    /// <summary>The newest NINA plugin on this server (docs/VERSIONS.md). Null: none set, or an older backend.</summary>
+    public Release? LatestPlugin { get; init; }
+    /// <summary>Whether any phone can get this observatory's alerts (docs/ALERT-REACH.md). Null: not known, or an older backend.</summary>
+    public AlertReach? AlertReach { get; init; }
+    /// <summary>
+    /// The observatory owner's plan flags (docs/PRO-GATES.md: powerPorts, sequenceReset, drawHorizon…). Only the flags
+    /// the server is sure of; null from an older backend. See <see cref="Plans.PlanFeatures"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, bool>? Features { get; init; }
+    /// <summary>Starting values from rigs like this one. Sent with some answers only: keep the last one.</summary>
+    public FleetStart? Fleet { get; init; }
+    /// <summary>
+    /// The hub switch for this observatory (docs/HUB-CLIENT-PLUGIN.md), sent with every answer while it is on. Null or
+    /// missing (today's backend): off, and the plugin behaves as it did before the hub existed.
+    /// </summary>
+    public HubInfo? Hub { get; init; }
+}
+
+/// <summary>The hub switch as the server sends it: <c>"hub": { "mode": "dual", "url": "wss://…" }</c>.</summary>
+public sealed record HubInfo {
+    /// <summary>off | dual | primary. Anything else, or missing: off. (primary is a later phase: this build dual-sends.)</summary>
+    public string? Mode { get; init; }
+    /// <summary>The hub's address, <c>wss://host</c> (an optional path prefix is kept). Missing or not a secure WebSocket address: off.</summary>
+    public string? Url { get; init; }
+}
+
+/// <summary>Can a phone be reached? The plugin warns in its options when none can.</summary>
+public sealed record AlertReach {
+    /// <summary>ok | none (nobody's phone) | ownerNone (not the owner's, but a collaborator's).</summary>
+    public string? State { get; init; }
+    /// <summary>never (no phone registered) | refused (the push service dropped the registration) | off (notifications switched off).</summary>
+    public string? Reason { get; init; }
+    /// <summary>Phones that can get a push.</summary>
+    public int Phones { get; init; }
+    public DateTimeOffset? Since { get; init; }
+}
+
+/// <summary>A published release: what's out (the server's <c>config/releases</c>).</summary>
+public sealed record Release {
+    /// <summary>"2.1.8"</summary>
+    public required string Version { get; init; }
+    public string? Build { get; init; }
+    public string? Notes { get; init; }
+    /// <summary>Where to get it.</summary>
+    public string? Url { get; init; }
+    public DateTimeOffset? At { get; init; }
 }
 
 public sealed record BlobUpload {
@@ -177,8 +271,39 @@ public static class CommandTypes {
     /// <summary>The filters chosen in the app (args: NINA filter name → bandwidth in nm). Stored on the PC.</summary>
     public const string SetFilterBandwidths = "setFilterBandwidths";
 
+    /// <summary>
+    /// The user's hard limits for this setup's subs (args, each optional: guidingMax and fwhmMax in arcseconds, hfrMax in
+    /// pixels, eccentricityMax 0–1, minStars; the args are the whole set, so one left out is off). Stored on the PC and
+    /// applied from the next sub; a sub over a limit is rejected. Free. Harmless: it only changes how subs are marked.
+    /// </summary>
+    public const string SetGradingLimits = "setGradingLimits";
+
+    /// <summary>
+    /// "My optics changed" from the app: the grader's lasting star-size reference starts again. Harmless: it only
+    /// changes what later subs are compared with.
+    /// </summary>
+    public const string OpticsChanged = "opticsChanged";
+
+    /// <summary>
+    /// The readout modes the user prefers on this setup (args: broadband, narrowband = mode names; empty clears one).
+    /// Stored on the PC for the readiness check, which only warns: the camera's mode is never changed.
+    /// </summary>
+    public const string SetReadoutModes = "setReadoutModes";
+
     /// <summary>Work out the focus coach's view now and send it (Pro). Harmless: it only looks.</summary>
     public const string AdviseFocus = "adviseFocus";
+
+    /// <summary>
+    /// Send the night's full-size best sub (2048 px, kept on the PC) to the cloud for a phone (args: night,
+    /// "yyyy-MM-dd"; none = the newest). Harmless: it reads one file the plugin wrote itself.
+    /// </summary>
+    public const string BestSubFull = "bestSubFull";
+
+    /// <summary>
+    /// Cloud zoom (docs/CLOUD-ZOOM.md): send tiles of the newest sub, or of a night's kept best sub, to the cloud for
+    /// a phone (payload: v, frame, level, tiles). Harmless: it only sends parts of pictures this PC already holds.
+    /// </summary>
+    public const string ZoomTiles = "zoomTiles";
 
     /// <summary>Commands that steer only the owner's own Night Manager instructions.</summary>
     public static readonly IReadOnlyList<string> PhoneControl = [Answer, Acknowledge, FinishNight, Pause, Resume];
@@ -195,7 +320,21 @@ public static class CommandTypes {
     /// </summary>
     public const string Move = "move";
 
-    public static readonly IReadOnlyList<string> All = [Ping, AbortSequence, StopGuiding, ParkMount, CloseDome, WarmCamera, SafeShutdown, Answer, Acknowledge, FinishNight, Pause, Resume, SyncPause, SyncResume, SyncNow, SyncSchedule, LoadSequence, ReadSequence, ApplyTemplate, ReadTemplate, ReadCatalog, Equipment, Move];
+    /// <summary>
+    /// Someone asked for this NINA to be restarted (docs/RESTART-NINA.md) and NINA is still listening: the plugin only
+    /// passes the word to the Launcher's watcher, which asks the server what was asked. Harmless by itself; the
+    /// watcher acts only when "Allow restarting NINA from the app" is ticked on the PC.
+    /// </summary>
+    public const string RestartNina = "restartNina";
+
+    /// <summary>
+    /// "Move rejected subs" for a finished night (args: action = preview | move | undo, sessionId). Files are only
+    /// renamed into a rejected folder on their own drive, never deleted or overwritten (see
+    /// <see cref="Sorting.RejectSorter"/>). Its own tick in NINA, off by default.
+    /// </summary>
+    public const string SortRejects = "sortRejects";
+
+    public static readonly IReadOnlyList<string> All = [RestartNina, Ping, AbortSequence, StopGuiding, ParkMount, CloseDome, WarmCamera, SafeShutdown, Answer, Acknowledge, FinishNight, Pause, Resume, SyncPause, SyncResume, SyncNow, SyncSchedule, LoadSequence, ReadSequence, ApplyTemplate, ReadTemplate, ReadCatalog, ImportHistory, CheckReadiness, AdviseExposure, SetFilterBandwidths, SetReadoutModes, AdviseFocus, Equipment, Move, BestSubFull, SortRejects, OpticsChanged, SetGradingLimits, ZoomTiles];
 }
 
 public sealed record RemoteCommand {
@@ -217,6 +356,9 @@ public sealed record PairStartRequest {
     public required string SuggestedName { get; init; }
     public required string PluginVersion { get; init; }
     public string? NinaVersion { get; init; }
+    /// <summary>This PC's NINA profiles (its rigs) and its name: the server still knows the PC if its saved id is lost.</summary>
+    public IReadOnlyList<string>? RigIds { get; init; }
+    public string? MachineName { get; init; }
 }
 
 public sealed record PairStartResponse {

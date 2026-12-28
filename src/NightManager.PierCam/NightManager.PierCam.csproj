@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Night Manager pier camera helper: drives ZWO pier cameras in its own process, with its own copy of ZWO's driver
+    loaded, so NINA's ZWO imaging camera never shares the driver with it (sharing broke imaging downloads, 7 Nov 2026).
+    The plugin starts it on demand and talks to it over stdin/stdout. Shipped in the plugin's PierCam subfolder.
+  -->
+  <Import Project="../../Plugin.props" />
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>false</UseWPF>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <RootNamespace>NightManager.PierCam</RootNamespace>
+    <AssemblyName>NightManager.PierCam</AssemblyName>
+    <RollForward>Major</RollForward>
+    <!-- A Windows NightManager.PierCam.exe even when built on Linux; framework-dependent, so NINA's .NET runs it. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyTitle>The Night Manager pier camera helper</AssemblyTitle>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NightManager.Core/NightManager.Core.csproj" />
+  </ItemGroup>
+</Project>
+

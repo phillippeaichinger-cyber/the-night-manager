@@ -15,17 +15,56 @@ using NightManager.Core.Syncthing;
 namespace NightManager.Launcher;
 
 /// <summary>
-/// Runs once at Windows logon (registered by the plugin when "Start NINA when this PC starts" is on): reports "PC up",
-/// fetches the startup plan saved in the app, and starts NINA's profiles in order. Exits when done.
+/// Runs at Windows logon (registered by the plugin). Two jobs, each with its own tick on the PC:
+/// <list type="bullet">
+/// <item>"Start NINA when this PC starts": reports "PC up", fetches the startup plan saved in the app and starts
+/// NINA's profiles in order.</item>
+/// <item>"Allow restarting NINA from the app": then stays running as a small watcher (docs/RESTART-NINA.md). The plugin
+/// also starts it with <c>--watch</c> when NINA opens and no watcher is running.</item>
+/// </list>
 /// </summary>
 internal static class Program {
     private static int Main(string[] args) {
-        // One Launcher at a time (a second logon, or started by hand while one runs).
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NINA", "NightManager");
+        var log = new FileLog(Path.Combine(root, "launcher", "launcher.log"));
+        var bootedAt = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
+        var code = args.Contains("--watch") ? 0 : Boot(args, root, log);
+        // "--now" is the plugin's Test button: the start only.
+        if (!args.Contains("--now")) Watch(root, log, bootedAt);
+        return code;
+    }
+
+    /// <summary>The always-on part: one per PC, only while "Allow restarting NINA from the app" is ticked.</summary>
+    private static void Watch(string root, INmLog log, DateTimeOffset bootedAt) {
+        using var single = new Mutex(initiallyOwned: true, @"Local\NightManager.Launcher.Watch", out var first);
+        if (!first) return;
+        try {
+            var settingsPath = Path.Combine(root, "settings.json");
+            LauncherSettings Settings() {
+                try { return InstallationSettings.Load(settingsPath).Launcher; } catch (Exception) { return new LauncherSettings(); }
+            }
+            if (!Settings().AllowRestart) return;
+            var installation = InstallationSettings.Load(settingsPath);
+            var version = typeof(Program).Assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version ?? "0";
+            using var transport = new HttpApiTransport(new Uri(installation.ServiceUrl), $"NightManager-Launcher/{version}");
+            var credentials = Path.Combine(root, "credential.bin");
+            var localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var watcher = new NinaWatcher(new WindowsHost(log), transport, () => Credential.Load(credentials, log), root, Settings,
+                () => StartupInventoryBuilder.Build(Settings(), root, localData, programs), bootedAt, log, version);
+            // Below-normal priority: this runs on an imaging PC, and NINA comes first.
+            try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch (Exception) { }
+            watcher.RunAsync(CancellationToken.None).GetAwaiter().GetResult();
+        } catch (Exception ex) {
+            log.Error("Watcher stopped", ex);
+        }
+    }
+
+    private static int Boot(string[] args, string root, INmLog log) {
+        // One Launcher start at a time (a second logon, or started by hand while one runs).
         using var single = new Mutex(initiallyOwned: true, @"Local\NightManager.Launcher", out var first);
         if (!first) return 0;
 
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NINA", "NightManager");
-        var log = new FileLog(Path.Combine(root, "launcher", "launcher.log"));
         try {
             var installation = InstallationSettings.Load(Path.Combine(root, "settings.json"));
             // Syncthing first: it starts at logon too, and would upload freely until NINA opens and the plugin takes
@@ -50,6 +89,7 @@ internal static class Program {
                 Settings = settings with { Enabled = true },
                 Inventory = inventory,
                 OpenSessions = StartupInventoryBuilder.OpenSessions(root, inventory.Profiles),
+                DataRoot = root,
             }, timeout.Token).GetAwaiter().GetResult();
             log.Info($"Done: {result.Status.Phase}{(result.Status.Message is null ? "" : " (" + result.Status.Message + ")")}" + (result.UsedCachedPlan ? ", using the saved plan" : ""));
             syncthing.Wait(TimeSpan.FromMinutes(4));
@@ -62,8 +102,71 @@ internal static class Program {
 }
 
 /// <summary>NINA's processes (their command lines say which profile) and starting one, on the logged-on desktop.</summary>
-internal sealed class WindowsHost(INmLog log) : ILauncherHost {
+internal sealed class WindowsHost(INmLog log) : INinaProcessHost {
+    /// <summary>Which profile each NINA process was opened with (process id + start time → profile), read once per process.</summary>
+    private readonly Dictionary<(int Pid, long Started), string?> profileOf = [];
+
     public DateTimeOffset Now => DateTimeOffset.UtcNow;
+
+    /// <summary>
+    /// Every NINA.exe: its process id, whether its window answers Windows, and the profile on its command line. The
+    /// command line needs WMI, which is slow, so it's asked once per process and remembered.
+    /// </summary>
+    public IReadOnlyList<NinaProcess> Processes() {
+        var found = new List<NinaProcess>();
+        var seen = new HashSet<(int, long)>();
+        foreach (var process in Process.GetProcessesByName("NINA")) {
+            using (process) {
+                try {
+                    var key = (process.Id, process.StartTime.ToFileTimeUtc());
+                    seen.Add(key);
+                    if (!profileOf.TryGetValue(key, out var profile)) {
+                        profile = CommandLineProfile(process.Id);
+                        profileOf[key] = profile;
+                    }
+                    found.Add(new NinaProcess { Pid = process.Id, ProfileId = profile, Responding = process.MainWindowHandle == IntPtr.Zero || process.Responding });
+                } catch (Exception) {
+                    // It ended while being looked at.
+                }
+            }
+        }
+        foreach (var gone in profileOf.Keys.Where(k => !seen.Contains(k)).ToList()) profileOf.Remove(gone);
+        return found;
+    }
+
+    private string? CommandLineProfile(int pid) {
+        try {
+            using var search = new ManagementObjectSearcher($"SELECT CommandLine FROM Win32_Process WHERE ProcessId = {pid}");
+            foreach (var process in search.Get()) return ProfileOf(process["CommandLine"] as string ?? string.Empty);
+        } catch (Exception ex) {
+            log.Debug($"Couldn't read NINA's command line: {ex.Message}");
+        }
+        return null;
+    }
+
+    /// <summary>The same as pressing the window's close button (WM_CLOSE to NINA's main window).</summary>
+    public bool RequestClose(int pid) {
+        try {
+            using var process = Process.GetProcessById(pid);
+            return process.ProcessName.Equals("NINA", StringComparison.OrdinalIgnoreCase) && process.CloseMainWindow();
+        } catch (Exception ex) {
+            log.Warning($"Couldn't ask NINA (process {pid}) to close: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>Ends that one process (TerminateProcess), not its children: drivers and PHD2 are left alone.</summary>
+    public bool Kill(int pid) {
+        try {
+            using var process = Process.GetProcessById(pid);
+            if (!process.ProcessName.Equals("NINA", StringComparison.OrdinalIgnoreCase)) return false;
+            process.Kill(entireProcessTree: false);
+            return true;
+        } catch (Exception ex) {
+            log.Warning($"Couldn't end NINA (process {pid}): {ex.Message}");
+            return false;
+        }
+    }
 
     public Task Delay(TimeSpan delay, CancellationToken token) => Task.Delay(delay, token);
 

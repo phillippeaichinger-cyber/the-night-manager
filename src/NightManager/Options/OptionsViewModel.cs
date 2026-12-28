@@ -135,6 +135,9 @@ namespace NightManager.Plugin.Options {
         [ObservableProperty]
         private bool shareTargetScheduler;
 
+        [ObservableProperty]
+        private bool shareResearchData;
+
         /// <summary>What the observatory's owner switched off in the app (null when nothing is).</summary>
         [ObservableProperty]
         private string appDataOffText;
@@ -190,7 +193,7 @@ namespace NightManager.Plugin.Options {
         partial void OnSelectedCameraChanged(CameraRow value) {
             OnPropertyChanged(nameof(SelectedIsZwo));
             if (value?.IsZwo == true && ZwoCameraNames.Count == 0) {
-                RefreshZwoCameras();
+                _ = RefreshZwoCamerasAsync();
             }
         }
 
@@ -202,14 +205,28 @@ namespace NightManager.Plugin.Options {
         [ObservableProperty]
         private string zwoMessage;
 
+        private bool zwoLooking;
+
+        /// <summary>Asks the pier camera helper in the background (it can take seconds): NINA's window never waits on it.</summary>
         [RelayCommand]
-        private void RefreshZwoCameras() {
-            var (names, error) = service.ZwoCameraNames();
-            ZwoCameraNames.Clear();
-            foreach (var name in names) {
-                ZwoCameraNames.Add(name);
+        private async Task RefreshZwoCamerasAsync() {
+            if (zwoLooking) {
+                return;
             }
-            ZwoMessage = error ?? $"{names.Count} found. NINA's own camera isn't listed; don't pick the guide camera if PHD2 uses it.";
+            zwoLooking = true;
+            ZwoMessage = "Looking…";
+            try {
+                var (names, error) = await service.ZwoCameraNamesAsync();
+                ZwoCameraNames.Clear();
+                foreach (var name in names) {
+                    ZwoCameraNames.Add(name);
+                }
+                ZwoMessage = error ?? $"{names.Count} found. NINA's own camera isn't listed; don't pick the guide camera if PHD2 uses it.";
+            } catch (Exception ex) {
+                ZwoMessage = $"Couldn't look for ZWO cameras: {ex.Message}";
+            } finally {
+                zwoLooking = false;
+            }
         }
 
         private void FillCameraLists(string selectId) {
@@ -220,7 +237,7 @@ namespace NightManager.Plugin.Options {
                 row.PropertyChanged += (_, e) => {
                     if (e.PropertyName == nameof(CameraRow.KindIndex) && ReferenceEquals(row, SelectedCamera)) {
                         OnPropertyChanged(nameof(SelectedIsZwo));
-                        if (row.IsZwo && ZwoCameraNames.Count == 0) RefreshZwoCameras();
+                        if (row.IsZwo && ZwoCameraNames.Count == 0) _ = RefreshZwoCamerasAsync();
                     }
                 };
             }
@@ -297,6 +314,15 @@ namespace NightManager.Plugin.Options {
         /// <summary>What the last history send found (or that it happens by itself after installing).</summary>
         [ObservableProperty]
         private string historyMessage = "Sent automatically a few minutes after installing; send again any time.";
+
+        /// <summary>What "My optics changed" did (or what it is for, before it is pressed).</summary>
+        [ObservableProperty]
+        private string opticsChangedMessage = "Press after changing the telescope, a reducer or the spacing.";
+
+        [RelayCommand]
+        private void OpticsChanged() {
+            OpticsChangedMessage = service.OpticsChanged("plugin");
+        }
 
         [RelayCommand]
         private async Task ImportHistoryAsync() {
@@ -385,6 +411,21 @@ namespace NightManager.Plugin.Options {
         [ObservableProperty]
         private string localLinkStatus;
 
+        [ObservableProperty]
+        private bool lowBandwidth;
+
+        partial void OnLowBandwidthChanged(bool value) {
+            if (suppressApply) {
+                return;
+            }
+            try {
+                service.SetLowBandwidth(value);
+            } catch (Exception ex) {
+                NinaLog.Instance.Error("Could not save the slow internet setting", ex);
+                StatusDetail = "The slow internet setting could not be saved: " + ex.Message;
+            }
+        }
+
         partial void OnRemoteObservatoryChanged(bool value) {
             if (suppressApply) {
                 return;
@@ -462,14 +503,17 @@ namespace NightManager.Plugin.Options {
         [ObservableProperty]
         private bool allowSafeShutdown;
 
-        /// <summary>Hands-on control shows on the dev channel only until it's released.</summary>
-        public bool ShowDevFeatures => NightManager.Core.Settings.InstallationSettings.IsDevChannel;
-
         [ObservableProperty]
         private bool allowEquipment;
 
         [ObservableProperty]
         private bool allowMove;
+
+        [ObservableProperty]
+        private bool allowSortRejects;
+
+        [ObservableProperty]
+        private string rejectedFolderPattern = string.Empty;
 
         [ObservableProperty]
         private string serviceUrl;
@@ -556,6 +600,7 @@ namespace NightManager.Plugin.Options {
         partial void OnLiveUpdatesChanged(bool value) => Apply(s => s with { LiveUpdates = value });
         partial void OnLiveGuideGraphChanged(bool value) => Apply(s => s with { LiveGuideGraph = value });
         partial void OnShareTargetSchedulerChanged(bool value) => Apply(s => s with { ShareTargetScheduler = value });
+        partial void OnShareResearchDataChanged(bool value) => Apply(s => s with { ShareResearchData = value });
 
         partial void OnNotifyCameraCooledChanged(bool value) => Apply(s => s with { NotifyCameraCooled = value });
 
@@ -637,6 +682,10 @@ namespace NightManager.Plugin.Options {
 
         partial void OnAllowMoveChanged(bool value) => SetAllowed(CommandTypes.Move, value);
 
+        partial void OnAllowSortRejectsChanged(bool value) => SetAllowed(CommandTypes.SortRejects, value);
+
+        partial void OnRejectedFolderPatternChanged(string value) => Apply(s => s with { RejectedFolderPattern = string.IsNullOrWhiteSpace(value) ? null : value.Trim() });
+
         partial void OnServiceUrlChanged(string value) {
             if (suppressApply || !Uri.TryCreate(value, UriKind.Absolute, out var uri) || !(uri.Scheme == Uri.UriSchemeHttps || uri.IsLoopback)) {
                 return;
@@ -707,12 +756,15 @@ namespace NightManager.Plugin.Options {
                 LiveUpdates = settings.LiveUpdates;
                 LiveGuideGraph = settings.LiveGuideGraph;
                 ShareTargetScheduler = settings.ShareTargetScheduler;
+                ShareResearchData = settings.ShareResearchData;
                 NotifyCameraCooled = settings.NotifyCameraCooled;
                 NotifyAutofocus = settings.NotifyAutofocus;
                 OpticsAnalysis = settings.OpticsAnalysis;
                 FocuserStepMicrons = settings.FocuserStepMicrons?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
                 AllowPlansFromApp = settings.AllowPlansFromApp;
                 AllowStartFromApp = settings.AllowStartFromApp;
+                LoadSequenceProgressSettings(settings);
+                LoadDualBandSettings(settings);
                 SendFileNames = settings.SendFileNames;
                 WriteCullList = settings.WriteCullList;
                 GradingSensitivity = settings.GradingSensitivity;
@@ -725,8 +777,11 @@ namespace NightManager.Plugin.Options {
                 AllowSafeShutdown = settings.AllowedCommands.Contains(CommandTypes.SafeShutdown);
                 AllowEquipment = settings.AllowedCommands.Contains(CommandTypes.Equipment);
                 AllowMove = settings.AllowedCommands.Contains(CommandTypes.Move);
+                AllowSortRejects = settings.AllowedCommands.Contains(CommandTypes.SortRejects);
+                RejectedFolderPattern = settings.RejectedFolderPattern ?? string.Empty;
                 ServiceUrl = service.Installation.ServiceUrl;
                 RemoteObservatory = service.Installation.RemoteObservatory;
+                LowBandwidth = service.Installation.LowBandwidth;
                 var st = service.SyncthingSettings;
                 SyncthingEnabled = st.Enabled;
                 SyncthingUrl = st.Url;
@@ -801,6 +856,9 @@ namespace NightManager.Plugin.Options {
             SyncthingStatus = service.SyncthingSummary;
             LocalLinkStatus = service.LocalLinkStatus;
             CamerasStatus = service.CamerasSummary;
+            RefreshUpdates();
+            RefreshAlerts();
+            RefreshSequenceNotice();
             ApplyDemoIfOn();
         }
 

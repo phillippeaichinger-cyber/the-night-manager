@@ -31,8 +31,8 @@ namespace NightManager.Plugin.Runtime {
                             continue;
                         }
                         // Tonight's preview starts now if the night has begun; later nights at their dusk.
-                        var from = day == 0 && DateTime.Now > start ? DateTime.Now : start;
-                        var plan = await scheduler.PreviewAsync(profileId, from, token);
+                        var started = day == 0 && DateTime.Now > start;
+                        var plan = await scheduler.PreviewAsync(profileId, started ? DateTime.Now : start, token, fromNow: started);
                         if (plan is null) {
                             return; // TS's API is off: nothing to forecast with
                         }

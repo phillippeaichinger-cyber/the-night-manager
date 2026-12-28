@@ -25,6 +25,13 @@ public sealed partial class StatusBar {
     private static readonly TimeSpan Jitter = TimeSpan.FromSeconds(4);
 
     private readonly Dictionary<string, DateTimeOffset> untils = new(StringComparer.Ordinal);
+    /// <summary>When each line, word for word (progress included), was first seen.</summary>
+    private readonly Dictionary<string, DateTimeOffset> firstSeen = new(StringComparer.Ordinal);
+
+    /// <summary>A line that hasn't changed for this long while nothing runs is something NINA left behind.</summary>
+    public static readonly TimeSpan StaleWhenIdle = TimeSpan.FromMinutes(10);
+    /// <summary>The same while a sequence or a phone job runs (other than the sequence's own line).</summary>
+    public static readonly TimeSpan StaleWhileBusy = TimeSpan.FromMinutes(60);
 
     [GeneratedRegex(@"^(?<text>.*?)\s*(?<a>\d{1,3}:\d{2}(?::\d{2})?)\s*/\s*(?<b>\d{1,3}:\d{2}(?::\d{2})?)$")]
     private static partial Regex ClockOfClock();
@@ -76,6 +83,48 @@ public sealed partial class StatusBar {
 
         return lines;
     }
+
+    /// <summary>
+    /// Drops lines NINA left behind in its status bar: "Connecting" for a device that is connected (NINA doesn't
+    /// always clear it), and lines that haven't changed for a long time with no countdown running, such as an
+    /// autofocus from last night that never reported finishing. The sequence's own line stays while it runs.
+    /// </summary>
+    /// <param name="connected">Whether the device a line's source names is connected (null: not a device or unknown).</param>
+    public IReadOnlyList<ActivityLine> Fresh(IReadOnlyList<ActivityLine> lines, DateTimeOffset now, bool sequenceRunning, bool jobRunning,
+        string sequenceSource, Func<string, bool?> connected) {
+        var kept = new List<ActivityLine>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var line in lines) {
+            var key = string.Join("\u001f", line.Source, line.Text, line.Detail, line.Count, line.Progress?.ToString(CultureInfo.InvariantCulture));
+            seen.Add(key);
+            if (!firstSeen.TryGetValue(key, out var since)) {
+                firstSeen[key] = since = now;
+            }
+
+            var device = connected(line.Source);
+            if (device == true && Says(line.Text, "connecting") || device == false && Says(line.Text, "disconnecting")) {
+                continue;
+            }
+
+            var isSequence = string.Equals(line.Source, sequenceSource, StringComparison.OrdinalIgnoreCase);
+            if (isSequence && sequenceRunning) {
+                kept.Add(line);
+                continue;
+            }
+            var counting = line.Until is { } until && until > now - TimeSpan.FromMinutes(1);
+            var limit = sequenceRunning || jobRunning ? StaleWhileBusy : StaleWhenIdle;
+            if (!counting && now - since >= limit) {
+                continue;
+            }
+            kept.Add(line);
+        }
+        foreach (var gone in firstSeen.Keys.Where(k => !seen.Contains(k)).ToList()) {
+            firstSeen.Remove(gone);
+        }
+        return kept;
+    }
+
+    private static bool Says(string text, string word) => text.StartsWith(word, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The one-line summary: what the sequence waits for (with when), what it is doing, or whatever else NINA

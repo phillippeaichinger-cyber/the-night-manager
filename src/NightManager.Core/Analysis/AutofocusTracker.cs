@@ -14,6 +14,11 @@ public sealed class AutofocusTracker {
 
     public static readonly TimeSpan KeepAfterFinish = TimeSpan.FromMinutes(15);
     public static readonly TimeSpan GiveUpAfter = TimeSpan.FromMinutes(15);
+    /// <summary>
+    /// No autofocus takes this long without a single new point or focuser move: given up even if the sequence still
+    /// seems to be in it (a run that was cut off keeps NINA's "running" mark on its instruction).
+    /// </summary>
+    public static readonly TimeSpan GiveUpAnyway = TimeSpan.FromMinutes(45);
 
     public AutofocusState? Current {
         get { lock (gate) { return state; } }
@@ -126,13 +131,38 @@ public sealed class AutofocusTracker {
         }
     }
 
+    /// <summary>
+    /// A light sub whose exposure began after the run started was saved: focusing is over, whatever NINA did or didn't
+    /// report. A finish that never arrived (no NINA event, no report file) kept the run "running" for up to 45 minutes
+    /// while the rig was imaging again, and the Night Ribbon said "focusing" (1 Dec 2026). Ends it with what was seen
+    /// live; a report that turns up later still adds its curve. Null when nothing was running.
+    /// </summary>
+    public AutofocusState? EndByLightFrame(DateTimeOffset exposureStart, DateTimeOffset now) {
+        lock (gate) {
+            if (state?.Status != AutofocusStatus.Running || exposureStart <= state.StartedAt) {
+                return null;
+            }
+            state = state with {
+                Status = AutofocusStatus.Finished,
+                FinishedAt = now,
+                UpdatedAt = now,
+                Final = state.FocuserPosition is int position
+                    ? new FocusPoint { Position = position, Value = state.Points.Count > 0 ? state.Points.Min(p => p.Value) : 0 }
+                    : state.Final,
+                DurationSeconds = Math.Round((exposureStart - state.StartedAt).TotalSeconds),
+            };
+            return state;
+        }
+    }
+
     /// <summary>Periodic: give up on runs that never reported, and clear old results from the snapshot.</summary>
     public AutofocusState? Tick(DateTimeOffset now, bool stillRunningInSequence) {
         lock (gate) {
             if (state is null) {
                 return null;
             }
-            if (state.Status == AutofocusStatus.Running && !stillRunningInSequence && now - state.UpdatedAt > GiveUpAfter) {
+            var quiet = now - state.UpdatedAt;
+            if (state.Status == AutofocusStatus.Running && (quiet > GiveUpAnyway || !stillRunningInSequence && quiet > GiveUpAfter)) {
                 state = state with { Status = AutofocusStatus.Failed, FinishedAt = now, UpdatedAt = now };
                 return state;
             }

@@ -1,3 +1,4 @@
+using NightManager.Core.Cameras;
 using NightManager.Core.Contracts;
 using NINA.Equipment.Equipment;
 using NINA.Equipment.Equipment.MyCamera;
@@ -9,6 +10,7 @@ using NINA.Equipment.Equipment.MyGuider;
 using NINA.Equipment.Equipment.MyRotator;
 using NINA.Equipment.Equipment.MySafetyMonitor;
 using NINA.Equipment.Equipment.MySwitch;
+using NightManager.Core.Power;
 using NINA.Equipment.Equipment.MyTelescope;
 using NINA.Equipment.Equipment.MyWeatherData;
 using NINA.Equipment.Interfaces.Mediator;
@@ -63,6 +65,12 @@ namespace NightManager.Plugin.Runtime {
         /// <summary>RMS from individual guide steps (NINA 3.2 doesn't push the guider's RMS to plugins while guiding).</summary>
         public NightManager.Core.Analysis.GuidingMonitor GuideSteps { get; } = new();
 
+        /// <summary>NINA's custom horizon as last read from its file (NightManagerService.TickHorizon).</summary>
+        public HorizonState Horizon { get; set; }
+
+        /// <summary>How NINA shows guiding ("px" or "arcsec", its PHD2 guider scale), so the app can show the same.</summary>
+        public string GuideUnit { get; set; } = "arcsec";
+
         /// <summary>The current or last autofocus run, for the app's live focus view.</summary>
         public NightManager.Core.Analysis.AutofocusTracker Focusing { get; } = new();
 
@@ -97,6 +105,7 @@ namespace NightManager.Plugin.Runtime {
                     Dome = dome is null ? null : dome with { FollowingScope = dome.Connected && DomeFollowing() },
                     FlatDevice = flatDevice,
                     Switches = switches,
+                    Horizon = Horizon,
                     Control = Control(),
                     Sequence = sequence,
                     Scheduler = scheduler,
@@ -112,16 +121,20 @@ namespace NightManager.Plugin.Runtime {
                 Connected = info.Connected,
                 Name = info.Name,
                 Items = !info.Connected ? [] : (info.WritableSwitches ?? new System.Collections.ObjectModel.ReadOnlyCollection<NINA.Equipment.Interfaces.IWritableSwitch>([]))
-                    .Select(w => new SwitchItem { Index = w.Id, Name = w.Name, Value = Finite(w.Value), Writable = true, Min = Finite(w.Minimum), Max = Finite(w.Maximum), Step = Finite(w.StepSize) })
+                    .Select(w => PowerPorts.Describe(w.Id, w.Name, Finite(w.Value), true, Finite(w.Minimum), Finite(w.Maximum), Finite(w.StepSize)))
                     .Concat((info.ReadonlySwitches ?? new System.Collections.ObjectModel.ReadOnlyCollection<NINA.Equipment.Interfaces.ISwitch>([]))
-                        .Select(r => new SwitchItem { Index = r.Id, Name = r.Name, Value = Finite(r.Value), Writable = false }))
+                        .Select(r => PowerPorts.Describe(r.Id, r.Name, Finite(r.Value), false)))
                     .ToList()
             });
         }
 
         public void UpdateDeviceInfo(CameraInfo info) {
             var (exposureStart, exposureEnd) = ExposureTimes(info);
-            Set(ref camera, info, "camera", () => new CameraState {
+            Set(ref camera, info, "camera", () => {
+                var readout = Readout(info);
+                var gain = info.Connected && (info.Gains is null || info.Gains.Count == 0) ? ShotLimits.Range(info.CanSetGain, info.GainMin, info.GainMax) : null;
+                var offset = info.Connected ? ShotLimits.Range(info.CanSetOffset, info.OffsetMin, info.OffsetMax) : null;
+                return new CameraState {
                 Connected = info.Connected,
                 Name = info.Name,
                 State = info.Connected ? info.CameraState.ToString().ToLowerInvariant() : "disconnected",
@@ -133,11 +146,20 @@ namespace NightManager.Plugin.Runtime {
                 Offset = info.CanSetOffset ? info.Offset : null,
                 BinX = info.BinX,
                 BinY = info.BinY,
-                ReadoutMode = ReadoutModeName(info),
+                ReadoutMode = readout.Current,
+                ReadoutModes = readout.Modes,
+                SnapshotReadoutMode = readout.Snapshot,
+                SequenceReadoutMode = readout.Sequence,
+                GainMin = gain?.Min,
+                GainMax = gain?.Max,
+                OffsetMin = offset?.Min,
+                OffsetMax = offset?.Max,
+                MaxBin = MaxBin(info),
                 DewHeaterOn = info.HasDewHeater ? info.DewHeaterOn : null,
                 BatteryLevel = info.HasBattery ? info.Battery : null,
                 ExposureStartedAt = exposureStart,
                 ExposureEndsAt = exposureEnd
+                };
             });
         }
 
@@ -168,7 +190,31 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
+        /// <summary>The mount's Dec guide rate (arcsec/s) and site latitude, for the polar-alignment drift rows.</summary>
+        public double? MountGuideRateDec { get; private set; }
+        public double? MountLatitude { get; private set; }
+        /// <summary>Site elevation (m) as the mount reports it, and the air a connected weather device reports: for the polar fit's refraction term.</summary>
+        public double? MountElevation { get; private set; }
+        public double? WeatherPressure { get; private set; }
+        public double? WeatherTemperature { get; private set; }
+
+        /// <summary>Where the mount points now, for a guide step's drift row (null when unknown).</summary>
+        public NightManager.Core.Analysis.DriftContext? DriftContextNow() {
+            var m = mount;
+            var scale = GuideSteps.PixelScale;
+            if (m is not { Connected: true, RightAscension: double ra, SiderealTime: double lst } || m.Slewing == true || m.Tracking == false || scale <= 0) {
+                return null;
+            }
+            return new NightManager.Core.Analysis.DriftContext(lst - ra, m.Declination, m.Altitude,
+                m.SideOfPier is "east" or "west" ? m.SideOfPier : null, MountGuideRateDec, scale);
+        }
+
         public void UpdateDeviceInfo(TelescopeInfo info) {
+            if (info.Connected) {
+                MountGuideRateDec = Finite(info.GuideRateDeclinationArcsecPerSec) is double rate && rate > 0 ? rate : null;
+                MountLatitude = Finite(info.SiteLatitude);
+                MountElevation = Finite(info.SiteElevation);
+            }
             Set(ref mount, info, "mount", () => new MountState {
                 Connected = info.Connected,
                 Name = info.Name,
@@ -260,6 +306,8 @@ namespace NightManager.Plugin.Runtime {
         }
 
         public void UpdateDeviceInfo(WeatherDataInfo info) {
+            WeatherPressure = info.Connected ? Finite(info.Pressure) : null;
+            WeatherTemperature = info.Connected ? Finite(info.Temperature) : null;
             Set(ref weather, info, "weather", () => new WeatherState {
                 Connected = info.Connected,
                 Name = info.Name,
@@ -373,15 +421,39 @@ namespace NightManager.Plugin.Runtime {
                 RmsDec = live.RmsDec,
                 RmsTotal = live.RmsTotal,
                 PeakRa = live.PeakRa,
-                PeakDec = live.PeakDec
+                PeakDec = live.PeakDec,
+                RmsSteps = live.Steps,
+                RmsWindow = live.Window,
+                RmsUnit = GuideUnit
             };
         }
 
         private string GuiderStateText(bool isConnected) => !isConnected ? "disconnected" : guiding ? "guiding" : "idle";
 
-        private static string ReadoutModeName(CameraInfo info) {
-            var modes = info.ReadoutModes?.ToList();
-            return modes is { Count: > 1 } && info.ReadoutMode >= 0 && info.ReadoutMode < modes.Count ? modes[info.ReadoutMode] : null;
+        private IReadOnlyList<string> lastReadoutModes;
+
+        /// <summary>
+        /// The camera's readout modes by name (NightManager.Core.Cameras.ReadoutModes). The same list object is kept while
+        /// the driver's list doesn't change, so an unchanged camera still compares equal and sends nothing new.
+        /// </summary>
+        private CameraReadout Readout(CameraInfo info) {
+            if (!info.Connected) return new CameraReadout();
+            var readout = ReadoutModes.Describe(info.ReadoutModes, info.ReadoutMode, info.ReadoutModeForSnapImages, info.ReadoutModeForNormalImages);
+            lock (gate) {
+                if (readout.Modes is { } modes && lastReadoutModes is { } last && modes.SequenceEqual(last)) {
+                    return readout with { Modes = last };
+                }
+                lastReadoutModes = readout.Modes;
+            }
+            return readout;
+        }
+
+        private static int? MaxBin(CameraInfo info) {
+            try {
+                return info.Connected && info.BinningModes is { Count: > 0 } modes ? modes.Max(m => (int)m.X) : null;
+            } catch (Exception) {
+                return null;
+            }
         }
 
         private static double? Arcsec(RMSUnit unit) => unit is null ? null : Finite(unit.Arcseconds);

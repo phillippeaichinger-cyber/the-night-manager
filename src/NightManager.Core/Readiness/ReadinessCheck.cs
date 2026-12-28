@@ -27,6 +27,10 @@ public sealed record ReadinessInput {
     public bool? IsSafe { get; init; }
     /// <summary>The sequence check's findings (tips, and NINA's own warnings).</summary>
     public IReadOnlyList<ReadinessItem> SequenceFindings { get; init; } = [];
+    /// <summary>What Windows itself might do to the night (WindowsChecks): restart for updates, sleep, USB, the clock.</summary>
+    public IReadOnlyList<ReadinessItem> WindowsFindings { get; init; } = [];
+    /// <summary>The camera's readout mode against the user's preferences (null: not checked).</summary>
+    public ReadoutCheckInput? Readout { get; init; }
 }
 
 /// <summary>
@@ -132,7 +136,9 @@ public static class ReadinessCheck {
             });
         }
 
+        items.AddRange(input.WindowsFindings);
         items.AddRange(input.SequenceFindings);
+        if (input.Readout is { } readout) items.AddRange(ReadoutCheck.Evaluate(readout));
 
         var order = new[] { ReadinessStatus.Problem, ReadinessStatus.Warning, ReadinessStatus.Later, ReadinessStatus.Ok, ReadinessStatus.Tip };
         items = items.OrderBy(i => Array.IndexOf(order, i.Status)).ToList();

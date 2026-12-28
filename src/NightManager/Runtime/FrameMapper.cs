@@ -29,7 +29,11 @@ namespace NightManager.Plugin.Runtime {
                 Hfr = hfr,
                 Stars = starCount,
                 Median = e.Statistics is null ? null : StateCollector.Finite(e.Statistics.Median),
-                GuidingRmsTotal = GuidingArcsec(meta?.Image?.RecordedRMS, r => r.Total)
+                GuidingRmsTotal = GuidingArcsec(meta?.Image?.RecordedRMS, r => r.Total),
+                // For the lasting reference: star size is compared in arcseconds at the zenith.
+                Airmass = meta?.Telescope is null ? null : Positive(meta.Telescope.Airmass),
+                Scale = meta?.Camera is { PixelSize: > 0 } scaleCamera && meta.Telescope is { FocalLength: > 0 } scope
+                    ? 206.265 * scaleCamera.PixelSize * Math.Max(1, scaleCamera.BinX) / scope.FocalLength : null
             };
         }
 
@@ -61,7 +65,8 @@ namespace NightManager.Plugin.Runtime {
                 HfrStdDev = e.StarDetectionAnalysis is null ? null : Positive(e.StarDetectionAnalysis.HFRStDev),
                 Stars = metrics.Stars,
 #if NINA33
-                // Star FWHM and eccentricity are exposed by NINA 3.3+ (filled when the detector measures them).
+                // Star FWHM and eccentricity are exposed by NINA 3.3+ (filled when the detector measures them); where they're
+                // empty, and on 3.2, the plugin's own measurement fills them in (NightManagerService.StarShape).
                 Fwhm = e.StarDetectionAnalysis is null ? null : Positive(e.StarDetectionAnalysis.FWHM),
                 Eccentricity = e.StarDetectionAnalysis is null ? null : Positive(e.StarDetectionAnalysis.Eccentricity),
 #endif

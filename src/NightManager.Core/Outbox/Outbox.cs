@@ -27,12 +27,16 @@ public sealed class DurableOutbox {
     private readonly string itemsDirectory;
     private readonly string blobsDirectory;
     private readonly OutboxLimits limits;
+    private readonly string rootDirectory;
+    private volatile IReadOnlyList<(DestinationQueue Queue, Func<bool> Accepting)> destinations = [];
     private long nextOrder;
 
     public DurableOutbox(string rootDirectory, OutboxLimits? limits = null) {
         this.limits = limits ?? new OutboxLimits();
+        this.rootDirectory = rootDirectory;
         itemsDirectory = Path.Combine(rootDirectory, "items");
         blobsDirectory = Path.Combine(rootDirectory, "blobs");
+        SetAsideDirectory = Path.Combine(rootDirectory, "set-aside");
         Directory.CreateDirectory(itemsDirectory);
         Directory.CreateDirectory(blobsDirectory);
         CleanupTemporaryFiles();
@@ -44,6 +48,24 @@ public sealed class DurableOutbox {
             lock (gate) {
                 return Directory.EnumerateFiles(itemsDirectory, "*" + ItemExtension).Count();
             }
+        }
+    }
+
+    /// <summary>
+    /// A second destination for every item (the hub, during dual-send), tracked on its own: the items queue above
+    /// stays what goes to <c>/v2/ingest</c> and is emptied only by ingest; the destination's queue (a folder beside
+    /// it) gets a copy of each new item while <paramref name="accepting"/> says yes and is emptied only by that
+    /// destination's acknowledgements. Neither waits for, drops for or sets aside for the other. Pictures (side-car
+    /// blobs) are not copied. Asking again for the same name returns the same queue.
+    /// </summary>
+    public DestinationQueue AddDestination(string name, Func<bool> accepting, int maxItems = DestinationQueue.DefaultMaxItems) {
+        lock (gate) {
+            if (destinations.FirstOrDefault(d => d.Queue.Name == name).Queue is { } existing) {
+                return existing;
+            }
+            var queue = new DestinationQueue(name, Path.Combine(rootDirectory, "dest-" + SafeId(name)), maxItems);
+            destinations = [.. destinations, (queue, accepting)];
+            return queue;
         }
     }
 
@@ -59,6 +81,17 @@ public sealed class DurableOutbox {
             var fileName = string.Create(CultureInfo.InvariantCulture, $"{nextOrder++:D16}-{EvictionClass(item)}-{SafeId(item.Id)}{ItemExtension}");
             WriteAtomic(Path.Combine(itemsDirectory, fileName), System.Text.Encoding.UTF8.GetBytes(json));
             EnforceLimits();
+        }
+
+        // After the item is safe for ingest, and outside its lock: a destination that can't take its copy (a full
+        // disk, an item too large for it) changes nothing for ingest.
+        foreach (var (queue, accepting) in destinations) {
+            try {
+                if (accepting() && Live.HubMessages.KindOf(json) is { } kind) {
+                    queue.Add(item.Id, kind, json);
+                }
+            } catch (Exception) {
+            }
         }
     }
 
@@ -93,6 +126,36 @@ public sealed class DurableOutbox {
             }
 
             return entries;
+        }
+    }
+
+    /// <summary>Most items kept in <see cref="SetAsideDirectory"/>; the oldest go first.</summary>
+    public const int MaxSetAside = 200;
+
+    /// <summary>Where items the server kept failing on are kept for support (never sent again).</summary>
+    public string SetAsideDirectory { get; }
+
+    /// <summary>
+    /// Moves one item the server repeatedly failed on out of the queue, so the items behind it can go. Its file is
+    /// kept (bounded) so a support request can show what it was; its thumbnail is dropped.
+    /// </summary>
+    public void SetAside(OutboxEntry entry) {
+        lock (gate) {
+            try {
+                Directory.CreateDirectory(SetAsideDirectory);
+                File.Move(entry.ItemPath, Path.Combine(SetAsideDirectory, Path.GetFileName(entry.ItemPath)), overwrite: true);
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                TryDelete(entry.ItemPath);
+            }
+
+            if (entry.BlobPath is not null) {
+                TryDelete(entry.BlobPath);
+            }
+
+            var kept = Directory.EnumerateFiles(SetAsideDirectory, "*" + ItemExtension).Order(StringComparer.Ordinal).ToList();
+            foreach (var old in kept.Take(Math.Max(0, kept.Count - MaxSetAside))) {
+                TryDelete(old);
+            }
         }
     }
 

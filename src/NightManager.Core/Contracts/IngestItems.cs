@@ -21,6 +21,10 @@ namespace NightManager.Core.Contracts;
 [JsonDerivedType(typeof(HistoryImportItem), "historyImport")]
 [JsonDerivedType(typeof(ExposureAdviceItem), "exposureAdvice")]
 [JsonDerivedType(typeof(FocusAdviceItem), "focusAdvice")]
+[JsonDerivedType(typeof(RecordingItem), "recording")]
+[JsonDerivedType(typeof(BestSubFullItem), "bestSubFull")]
+[JsonDerivedType(typeof(NightLogItem), "nightLog")]
+[JsonDerivedType(typeof(ZoomTilesItem), "zoomTiles")]
 public abstract record IngestItem {
     public required string Id { get; init; }
     public required DateTimeOffset Timestamp { get; init; }
@@ -63,6 +67,8 @@ public static class EventKinds {
     public const string DeviceDisconnected = "device.disconnected";
     public const string SequenceStarted = "sequence.started";
     public const string SequenceFinished = "sequence.finished";
+    /// <summary>The sequence's dusk/dawn don't fit the active profile (an incident: open while they don't).</summary>
+    public const string SequenceNightTimes = "sequence.nightTimes";
     public const string SequenceItemFailed = "sequence.itemFailed";
     public const string TargetChanged = "sequence.targetChanged";
     public const string FilterChanged = "filter.changed";
@@ -122,6 +128,53 @@ public static class EventKinds {
 /// A still from an observatory camera (Pro). The picture goes to the one slot the camera has in the cloud,
 /// replacing the previous one: there is never a history. Kilobytes, not megabytes (see CameraPolicy).
 /// </summary>
+/// <summary>
+/// The night's full-size best sub (2048 px), sent only when a phone asked for it (the bestSubFull command). The
+/// picture is a side-car blob: the server answers with a signed upload link to best/{obs}/{setup}/{night}.jpg.
+/// </summary>
+public sealed record BestSubFullItem : IngestItem {
+    /// <summary>The night, as the server names it ("2026-11-07").</summary>
+    public required string Night { get; init; }
+    public string? FrameId { get; init; }
+    public required int Width { get; init; }
+    public required int Height { get; init; }
+    public required long Bytes { get; init; }
+}
+
+/// <summary>
+/// The answer to a zoomTiles command (docs/CLOUD-ZOOM.md §4): the frame's tile grid and each picture about to be
+/// uploaded, with its exact size. The pictures are one side-car file (Analysis.ZoomPack); the server answers with one
+/// upload link per picture it grants, named "&lt;item id&gt;#&lt;level&gt;-&lt;col&gt;-&lt;row&gt;" or "#overview".
+/// </summary>
+public sealed record ZoomTilesItem : IngestItem {
+    public required int V { get; init; }
+    /// <summary>The zoomTiles command's id.</summary>
+    public required string RequestId { get; init; }
+    public string? FrameId { get; init; }
+    public string? Night { get; init; }
+    /// <summary>The picture the tiles are cut from, in its own pixels.</summary>
+    public required int Width { get; init; }
+    public required int Height { get; init; }
+    public required int TileSize { get; init; }
+    public required int Levels { get; init; }
+    public required string StretchId { get; init; }
+    public ZoomOverviewInfo? Overview { get; init; }
+    public IReadOnlyList<ZoomTileInfo> Tiles { get; init; } = [];
+}
+
+public sealed record ZoomOverviewInfo {
+    public required int Width { get; init; }
+    public required int Height { get; init; }
+    public required long Bytes { get; init; }
+}
+
+public sealed record ZoomTileInfo {
+    public required int Level { get; init; }
+    public required int Col { get; init; }
+    public required int Row { get; init; }
+    public required long Bytes { get; init; }
+}
+
 public sealed record CameraFrameItem : IngestItem {
     public required string CameraId { get; init; }
     public required string Name { get; init; }
@@ -161,12 +214,19 @@ public sealed record FrameItem : IngestItem {
     public double? Hfr { get; init; }
     public double? HfrStdDev { get; init; }
     public int? Stars { get; init; }
-    /// <summary>Only present when a star detector that measures FWHM is selected (e.g. Hocus Focus).</summary>
+    /// <summary>
+    /// Median star FWHM (pixels) and eccentricity: NINA's when its star detector measures them (3.3+, e.g. Hocus Focus),
+    /// otherwise the plugin's own measurement (<see cref="NightManager.Core.Analysis.Optics.StarShape"/>), on every light frame.
+    /// </summary>
     public double? Fwhm { get; init; }
+    /// <summary><see cref="Fwhm"/> in arcseconds, when the image scale is known.</summary>
+    public double? FwhmArcsec { get; init; }
     public double? Eccentricity { get; init; }
     public double? Median { get; init; }
     public double? Mean { get; init; }
     public double? StdDev { get; init; }
+    /// <summary>The frame's brightness histogram with its clipped and saturated shares (docs/HISTOGRAM.md). Absent when not measured.</summary>
+    public NightManager.Core.Analysis.FrameHistogram? Hist { get; init; }
     public double? GuidingRmsTotal { get; init; }
     public double? GuidingRmsRa { get; init; }
     public double? GuidingRmsDec { get; init; }
@@ -177,6 +237,189 @@ public sealed record FrameItem : IngestItem {
     public double? FocuserTemperature { get; init; }
     public FrameGrade? Grade { get; init; }
     public ThumbnailInfo? Thumbnail { get; init; }
+    /// <summary>
+    /// A colour camera's light frame through a dual-band filter, measured and graded per channel (Hα from the red
+    /// pixels, [O III] from the greens and blue). Absent for every other frame. <see cref="Grade"/> is then the worse
+    /// of the two trusted channel grades.
+    /// </summary>
+    public DualBandReport? DualBand { get; init; }
+
+    // SNR outlook inputs (light frames only; each absent when unknown). See docs/SNR-OUTLOOK.md §2 and FrameSnrInputs.
+    /// <summary>The sequence target's right ascension, J2000, degrees (DSO container / Target Scheduler target).</summary>
+    public double? Ra { get; init; }
+    /// <summary>The sequence target's declination, J2000, degrees.</summary>
+    public double? Dec { get; init; }
+    /// <summary>
+    /// Robust background noise of the sub, ADU, 1σ: the exposure advisor's measurement (<c>SubSample.NoiseAdu</c>), taken
+    /// on the sub's own pixels at full resolution (never downsampled), so per pixel of the sub as saved: with camera
+    /// binning that is a binned pixel, matching <see cref="ReadNoiseAdu"/>, which is per setting including the bin.
+    /// </summary>
+    public double? BgNoise { get; init; }
+    /// <summary>Read noise for this sub's setting (gain|offset|bin|readout), ADU, from bias / dark flat / short darks, when known.</summary>
+    public double? ReadNoiseAdu { get; init; }
+    /// <summary>The camera's readout mode by name, when it has one (read noise differs between modes).</summary>
+    public string? ReadoutMode { get; init; }
+    /// <summary>Median background-subtracted flux of the measured stars, ADU (each star's aperture summed).</summary>
+    public double? StarFlux { get; init; }
+    /// <summary>
+    /// The target field's reference stars' typical flux in this sub, ADU (<see cref="NightManager.Core.Analysis.Optics.FieldFlux"/>):
+    /// the same stars in every sub of the field, so it follows transparency where <see cref="StarFlux"/> cannot. Only
+    /// comparable between subs with the same <see cref="FieldFluxRef"/>. Absent when the field's stars weren't found.
+    /// </summary>
+    public double? FieldFlux { get; init; }
+    /// <summary>Reference stars the figure comes from.</summary>
+    public int? FieldFluxStars { get; init; }
+    /// <summary>The reference star list's id on this PC; a new list (new framing, optics changed, PC replaced) has a new id.</summary>
+    public string? FieldFluxRef { get; init; }
+    /// <summary>The target's signal and noise on this light frame (docs/SNR-OUTLOOK.md §10.1). Absent when not measured.</summary>
+    public FrameTargetSignal? Tgt { get; init; }
+    /// <summary>
+    /// Stars with a saturated core in the sub's measured patches (nine patches, not the whole frame), and every star
+    /// those patches held, saturated ones included (<see cref="NightManager.Core.Analysis.Optics.StarShapeResult"/>).
+    /// Absent when not measured.
+    /// </summary>
+    public int? SaturatedStars { get; init; }
+    public int? PatchStars { get; init; }
+}
+
+/// <summary>
+/// A light frame's target signal, "x16u" on a background-flattened 2×2 bin (<see cref="NightManager.Core.Analysis.TargetSignal"/>):
+/// ADU per binned pixel (mean of 4), relative to <see cref="Sky"/>. On a colour (Bayer) sensor the main numbers are on the
+/// superpixel (R+G1+G2+B)/4, and <see cref="Ch"/> has each colour's own plane.
+/// </summary>
+public sealed record FrameTargetSignal {
+    /// <summary>Method version.</summary>
+    public int V { get; init; } = 1;
+    /// <summary>Mean signal of the blocks ranked 75–90 % (the target's faint areas).</summary>
+    public required double Faint { get; init; }
+    /// <summary>Mean signal of the blocks ranked 95–99 % (its bright areas).</summary>
+    public required double Bright { get; init; }
+    /// <summary>Background noise, 1σ per binned pixel, after flattening.</summary>
+    public required double Sigma { get; init; }
+    /// <summary>Background level, ADU per binned pixel.</summary>
+    public required double Sky { get; init; }
+    /// <summary>The bin the numbers are in (always 2).</summary>
+    public int Bin { get; init; } = 2;
+    /// <summary>True on a one-shot-colour (Bayer) sensor; absent on mono.</summary>
+    public bool? Osc { get; init; }
+    /// <summary>The Bayer pattern at the frame's pixel (0,0), the camera's offsets applied ("RGGB"); absent on mono.</summary>
+    public string? Pattern { get; init; }
+    /// <summary>Per colour, when the pattern is known and the frame unbinned; absent otherwise.</summary>
+    public FrameTargetChannels? Ch { get; init; }
+}
+
+public sealed record FrameTargetChannels {
+    public required FrameTargetChannel R { get; init; }
+    public required FrameTargetChannel G { get; init; }
+    public required FrameTargetChannel B { get; init; }
+}
+
+/// <summary>One colour's plane (one pixel per 2×2 cell; green the mean of the two): ADU, as <see cref="FrameTargetSignal"/>.</summary>
+public sealed record FrameTargetChannel {
+    public required double Faint { get; init; }
+    public required double Bright { get; init; }
+    public required double Sigma { get; init; }
+}
+
+/// <summary>Fills a frame report's SNR outlook inputs: light frames only, finite values only, RA from hours to degrees.</summary>
+public static class FrameSnrInputs {
+    public static FrameItem With(FrameItem item, double? targetRaHours, double? targetDec, double? bgNoise, double? readNoiseAdu, double? starFlux) {
+        if (!NightManager.Core.Analysis.FrameGrader.IsLight(item.ImageType)) {
+            return item;
+        }
+        double? ra = null, dec = null;
+        // Target Scheduler clears its target to 0/0 between plans: that's "unknown", not a real target.
+        if (targetRaHours is double h && targetDec is double d && double.IsFinite(h) && double.IsFinite(d) && d is >= -90 and <= 90 && !(h == 0 && d == 0)) {
+            ra = Math.Round((h % 24 + 24) % 24 * 15, 5);
+            dec = Math.Round(d, 5);
+        }
+        return item with {
+            Ra = ra,
+            Dec = dec,
+            BgNoise = Positive(bgNoise, 2),
+            ReadNoiseAdu = Positive(readNoiseAdu, 2),
+            StarFlux = Positive(starFlux, 1),
+        };
+    }
+
+    /// <summary>The frame report with its saturated-star count (light frames only; absent when not measured).</summary>
+    public static FrameItem WithSaturation(FrameItem item, NightManager.Core.Analysis.Optics.StarShapeResult? shape) =>
+        !NightManager.Core.Analysis.FrameGrader.IsLight(item.ImageType) || shape is null || shape.Detected <= 0 ? item
+            : item with { SaturatedStars = shape.Saturated, PatchStars = shape.Detected };
+
+    /// <summary>The frame report with its field brightness (light frames only; absent when not measured).</summary>
+    public static FrameItem WithFieldFlux(FrameItem item, NightManager.Core.Analysis.Optics.FieldFluxResult? field) {
+        if (!NightManager.Core.Analysis.FrameGrader.IsLight(item.ImageType) || field is null || !(field.Flux > 0) || !double.IsFinite(field.Flux)) {
+            return item with { FieldFlux = null, FieldFluxStars = null, FieldFluxRef = null };
+        }
+        return item with { FieldFlux = Math.Round(field.Flux, 1), FieldFluxStars = field.Stars, FieldFluxRef = field.ReferenceId };
+    }
+
+    /// <summary>
+    /// The frame report with <c>tgt</c> from a measurement (light frames only; absent when not measured or not finite).
+    /// <paramref name="osc"/>: the sensor is a colour one (sent even when its pattern, so the per-colour planes, is unknown).
+    /// </summary>
+    public static FrameItem WithTarget(FrameItem item, NightManager.Core.Analysis.TargetSignalResult? measured, bool osc = false) {
+        if (!NightManager.Core.Analysis.FrameGrader.IsLight(item.ImageType) || measured is null
+            || !new[] { measured.Faint, measured.Bright, measured.Sigma, measured.Sky }.All(double.IsFinite) || measured.Sigma <= 0) {
+            return item with { Tgt = null };
+        }
+        static FrameTargetChannel? Ch(NightManager.Core.Analysis.TargetSignalPlane? p) =>
+            p is not null && double.IsFinite(p.Faint) && double.IsFinite(p.Bright) && double.IsFinite(p.Sigma) && p.Sigma > 0
+                ? new FrameTargetChannel { Faint = Math.Round(p.Faint, 2), Bright = Math.Round(p.Bright, 2), Sigma = Math.Round(p.Sigma, 3) }
+                : null;
+        var (r, g, b) = (Ch(measured.R), Ch(measured.G), Ch(measured.B));
+        var colour = osc || measured.Pattern is not null;
+        return item with {
+            Tgt = new FrameTargetSignal {
+                Faint = Math.Round(measured.Faint, 2),
+                Bright = Math.Round(measured.Bright, 2),
+                Sigma = Math.Round(measured.Sigma, 3),
+                Sky = Math.Round(measured.Sky, 1),
+                Osc = colour ? true : null,
+                Pattern = colour ? measured.Pattern : null,
+                Ch = colour && r is not null && g is not null && b is not null ? new FrameTargetChannels { R = r, G = g, B = b } : null,
+            },
+        };
+    }
+
+    private static double? Positive(double? value, int digits) => value is double v && double.IsFinite(v) && v > 0 ? Math.Round(v, digits) : null;
+}
+
+/// <summary>A dual-band sub's two channels. Sizes in half-size pixels (one per 2×2 Bayer cell = 2 sensor pixels).</summary>
+public sealed record DualBandReport {
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public string? Filter { get; init; }
+    /// <summary>RGGB | BGGR | GRBG | GBRG: the pattern used, offsets applied.</summary>
+    public required string Bayer { get; init; }
+    public required DualBandChannelReport Ha { get; init; }
+    public required DualBandChannelReport Oiii { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public FrameGrade? GradeHa { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public FrameGrade? GradeOiii { get; init; }
+}
+
+public sealed record DualBandChannelReport {
+    /// <summary>Median signal-to-noise of the channel's brightest stars.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public double? Score { get; init; }
+    public int Stars { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public double? Hfr { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public double? Fwhm { get; init; }
+    /// <summary>FWHM in arcseconds (a half-size pixel is twice the image scale), when the scale is known.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public double? FwhmArcsec { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public double? Eccentricity { get; init; }
+    public double Background { get; init; }
+    public double Noise { get; init; }
+    public double SnrWeight { get; init; }
+    /// <summary>Strong enough to grade by; when not, <see cref="Reasons"/> says why.</summary>
+    public bool Trusted { get; init; }
+    public IReadOnlyList<string> Reasons { get; init; } = [];
 }
 
 public sealed record ThumbnailInfo {
@@ -218,6 +461,8 @@ public sealed record SessionItem : IngestItem {
     /// <summary>sequenceFinished | dawn | idle | manual | pluginStopped</summary>
     public string? EndReason { get; init; }
     public required SessionTotals Totals { get; init; }
+    /// <summary>With the ended session: Target Scheduler's verdicts on the night's subs, when it graded them (docs/LABELS.md).</summary>
+    public NightManager.Core.Scheduler.SchedulerGrades? SchedulerGrades { get; init; }
 }
 
 public sealed record SessionTotals {
@@ -231,11 +476,22 @@ public sealed record SessionTotals {
     public double? BestHfr { get; init; }
     public double? MedianHfr { get; init; }
     public double? MedianGuidingRms { get; init; }
+    /// <summary>Median star count of the lights (a transparency hint, compared with the rig's own nights).</summary>
+    public double? MedianStars { get; init; }
     public IReadOnlyList<TargetTotals> Targets { get; init; } = [];
+    /// <summary>Calibration frames by kind ("flat", "dark", "bias", "darkFlat"); null when none.</summary>
+    public IReadOnlyDictionary<string, int>? Calibration { get; init; }
     /// <summary>Where the dark hours went: seconds per bucket (imaging, autofocus, flip, slewing, guiding, waiting, unsafe, overhead, idle).</summary>
     public IReadOnlyDictionary<string, double>? Time { get; init; }
     /// <summary>Autofocus runs, flips and dithers this session.</summary>
     public IReadOnlyDictionary<string, int>? Counts { get; init; }
+    /// <summary>Quiet guiding stretches and their uncorrected Dec drift, for polar alignment (docs/NIGHT-ANALYSIS.md).</summary>
+    public NightManager.Core.Analysis.PolarDriftData? PolarDrift { get; init; }
+    /// <summary>
+    /// Polar alignment runs heard this night or in the hours before it (Three Point Polar Alignment's own figures):
+    /// the server sets them beside its drift estimate (docs/SCIENCE-RECORDS.md). Null when none.
+    /// </summary>
+    public IReadOnlyList<NightManager.Core.Analysis.PolarAlignmentRun>? PolarAligned { get; init; }
 }
 
 public sealed record TargetTotals {
@@ -264,4 +520,18 @@ public sealed record CommandResultItem : IngestItem {
     public required string CommandType { get; init; }
     public required string Outcome { get; init; }
     public string? Message { get; init; }
+    /// <summary>
+    /// True when NINA stopped while the command ran: whether it finished is unknown. Sent with Outcome "failed", the
+    /// value every server accepts; servers that know this field say "interrupted, outcome unknown" instead.
+    /// </summary>
+    public bool? Interrupted { get; init; }
+}
+
+/// <summary>What the server stores of an event's words; longer ones are clipped here (the server would skip them).</summary>
+public static class EventText {
+    public const int MaxTitle = 300;
+    public const int MaxMessage = 2000;
+
+    public static string? Clip(string? text, int max) =>
+        text is null || text.Length <= max ? text : text[..(max - 1)].TrimEnd() + "…";
 }

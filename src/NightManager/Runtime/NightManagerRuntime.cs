@@ -5,6 +5,13 @@ namespace NightManager.Plugin.Runtime {
 
         void SendUserNotification(string title, string message, string severity);
 
+        /// <summary>
+        /// A message from the sequence for the phone ("Notify my phone", "Send latest image"): refused straight away when
+        /// it can't reach the app at all (not paired, switched off), otherwise sent and given a few seconds to reach the
+        /// server. Offline, it stays queued and goes out when the internet is back.
+        /// </summary>
+        Task<SendOutcome> SendToPhoneAsync(string kind, string severity, string title, string message, IReadOnlyDictionary<string, object> data, CancellationToken token);
+
         /// <summary>Queues any event for the app (and a push, for the kinds the backend notifies about).</summary>
         void SendEvent(string kind, string severity, string title, string message, IReadOnlyDictionary<string, object> data = null);
 
@@ -29,6 +36,13 @@ namespace NightManager.Plugin.Runtime {
 
         /// <summary>Tells the app the night is over and a shutdown may follow (no alarm when the PC goes quiet).</summary>
         void AnnounceNightEnding(string message);
+    }
+
+    /// <summary>How a message for the phone fared: on the server (pushed from there), queued, or refused and why.</summary>
+    public sealed record SendOutcome(bool Delivered, bool Queued, string Problem) {
+        public static SendOutcome Sent { get; } = new(true, false, null);
+        public static SendOutcome Waiting(string why) => new(false, true, why);
+        public static SendOutcome Refused(string why) => new(false, false, why);
     }
 
     /// <summary>

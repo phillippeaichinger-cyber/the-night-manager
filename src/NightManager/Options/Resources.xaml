@@ -193,6 +193,32 @@
                             </StackPanel>
                             <TextBlock Text="{Binding StatusDetail}" Style="{StaticResource NightManager_Hint}" Margin="0,8,0,0"
                                        Visibility="{Binding StatusDetail, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
+                            <!-- A newer plugin is out: the link only; nothing installs by itself. -->
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0"
+                                        Visibility="{Binding UpdateText, Converter={StaticResource NightManager_EmptyToCollapsed}}">
+                                <TextBlock Text="{Binding UpdateText}" FontWeight="SemiBold" Foreground="#2BB673" VerticalAlignment="Center" />
+                                <Button Command="{Binding OpenUpdateCommand}" Height="24" Margin="10,0,0,0" VerticalAlignment="Center"
+                                        Visibility="{Binding UpdateUrl, Converter={StaticResource NightManager_EmptyToCollapsed}}">
+                                    <TextBlock Text="Get it" Margin="10,0" />
+                                </Button>
+                            </StackPanel>
+                            <TextBlock Text="{Binding UpdateNotes}" Style="{StaticResource NightManager_Hint}" Margin="0,4,0,0" TextWrapping="Wrap" MaxWidth="700" HorizontalAlignment="Left"
+                                       Visibility="{Binding UpdateNotes, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
+                            <!-- No phone can get this PC's alerts (docs/ALERT-REACH.md): said on every page, until one can. -->
+                            <Border Margin="0,10,0,0" Padding="12,9" CornerRadius="8" MaxWidth="760" HorizontalAlignment="Left"
+                                    BorderBrush="#E6194B" BorderThickness="1" Background="{DynamicResource TertiaryBackgroundBrush}"
+                                    Visibility="{Binding AlertWarningTitle, Converter={StaticResource NightManager_EmptyToCollapsed}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xE7BA;" FontFamily="Segoe MDL2 Assets" FontSize="15" Foreground="#E6194B" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                        <TextBlock Text="{Binding AlertWarningTitle}" FontWeight="SemiBold" FontSize="13.5" Foreground="#E6194B" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock Text="{Binding AlertWarningText}" Style="{StaticResource NightManager_Label}" FontSize="12.5" Margin="0,5,0,0" />
+                                </StackPanel>
+                            </Border>
+                            <!-- The loaded sequence: its file changed on disk, its progress was restored (or partly). -->
+                            <TextBlock Text="{Binding SequenceNotice}" Margin="0,8,0,0" TextWrapping="Wrap" MaxWidth="760" HorizontalAlignment="Left" FontSize="12.5" Foreground="#F0C418"
+                                       Visibility="{Binding SequenceNotice, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
                         </StackPanel>
 
                         <!-- Master switch -->
@@ -394,8 +420,58 @@
                                             <Run Text="Linked · credential" />
                                             <Run Text="{Binding CredentialHint, Mode=OneWay}" FontFamily="Consolas" />
                                         </TextBlock>
+                                        <!-- The owner's support ID: post it with a problem report (docs/VERSIONS.md). -->
+                                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0"
+                                                    Visibility="{Binding SupportIdText, Converter={StaticResource NightManager_EmptyToCollapsed}}">
+                                            <TextBlock Style="{StaticResource NightManager_Hint}" VerticalAlignment="Center"
+                                                       ToolTip="Post this when you report a problem, so we can find your observatory.">
+                                                <Run Text="Owner's support ID:" />
+                                                <Run Text="{Binding SupportIdText, Mode=OneWay}" FontFamily="Consolas" FontWeight="SemiBold" />
+                                            </TextBlock>
+                                            <Button Command="{Binding CopySupportIdCommand}" Height="24" Margin="10,0,0,0" VerticalAlignment="Center">
+                                                <TextBlock Text="Copy" Margin="10,0" />
+                                            </Button>
+                                            <TextBlock Text="{Binding SupportIdMessage}" Style="{StaticResource NightManager_Hint}" VerticalAlignment="Center" Margin="8,0,0,0"
+                                                       Visibility="{Binding SupportIdMessage, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </DockPanel>
+                            </Border>
+
+                            <!-- Send a test alert: proves the chain from this PC to the lock screen, step by step. -->
+                            <Border Style="{StaticResource NightManager_Row}"
+                                    Visibility="{Binding IsPaired, Converter={StaticResource NightManager_BoolToVisibility}}">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Command="{Binding SendTestAlertCommand}" MinWidth="150" Height="32" VerticalAlignment="Center" Margin="16,0,0,0">
+                                            <TextBlock Text="Send a test alert" Margin="14,0" />
+                                        </Button>
+                                        <StackPanel>
+                                            <TextBlock Text="Alerts to your phone" Style="{StaticResource NightManager_Label}" FontWeight="SemiBold" />
+                                            <TextBlock Style="{StaticResource NightManager_Hint}"
+                                                       Text="Sends a test from this PC to every phone that gets this observatory's alerts, and shows whether it arrived. It is marked as a test and starts nothing." />
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <StackPanel Margin="0,10,0,0" Visibility="{Binding AlertTestSummary, Converter={StaticResource NightManager_EmptyToCollapsed}}">
+                                        <TextBlock Text="{Binding AlertTestSummary}" FontWeight="SemiBold" FontSize="13">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{DynamicResource PrimaryBrush}" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding AlertTestKind}" Value="ok">
+                                                            <Setter Property="Foreground" Value="#2BB673" />
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding AlertTestKind}" Value="failed">
+                                                            <Setter Property="Foreground" Value="#E6194B" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding AlertTestLines}" Style="{StaticResource NightManager_Hint}" Margin="0,5,0,0" TextWrapping="Wrap" LineHeight="19"
+                                                   Visibility="{Binding AlertTestLines, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
+                                    </StackPanel>
+                                </StackPanel>
                             </Border>
 
                             <!-- The code, big, while pairing -->
@@ -563,6 +639,18 @@
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding ShareResearchData}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Share focus and optics data for research" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Copies this rig's focus, star and equipment measurements and rough latitude into our research data, filed under a random code; never your images or name. Untick to stop and delete this rig's copy." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" />
+                                        <TextBlock FontSize="12" Margin="0,3,0,0" HorizontalAlignment="Left">
+                                            <Hyperlink Command="{Binding OpenResearchPrivacyCommand}" Foreground="#4EA1FF" ToolTip="https://www.ninanightagent.com/privacy#research">How research data is used</Hyperlink>
+                                        </TextBlock>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
                         </StackPanel>
                     </Border>
 
@@ -639,7 +727,46 @@
                                     <ComboBox DockPanel.Dock="Right" ItemsSource="{Binding Sensitivities}" SelectedItem="{Binding GradingSensitivity}" Width="150" VerticalAlignment="Center" Margin="16,0,0,0" />
                                     <StackPanel>
                                         <TextBlock Text="Grading sensitivity" Style="{StaticResource NightManager_Label}" />
-                                        <TextBlock Text="Each frame is compared with recent good frames of the same target, filter and exposure, so no tuning per telescope is needed." Style="{StaticResource NightManager_Hint}" />
+                                        <TextBlock Text="Each frame is compared with recent good frames of the same target, filter and exposure, and with this rig's usual from earlier nights (star size through each filter, guiding, star brightness on each target), so no tuning per telescope is needed. The usual from earlier nights can mark a frame marginal; it never rejects one." Style="{StaticResource NightManager_Hint}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Right" Command="{Binding OpticsChangedCommand}" MinWidth="150" Height="30" VerticalAlignment="Center" Margin="16,0,0,0"><TextBlock Text="My optics changed" Margin="10,0" /></Button>
+                                    <StackPanel>
+                                        <TextBlock Text="A new telescope, reducer or spacing" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="This rig's usual star size comes from its last 30 nights. After changing the optics, those nights no longer describe it: this starts the comparison again from tonight. Until three new nights are in, frames are compared with recent good frames only." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" />
+                                        <TextBlock Text="{Binding OpticsChangedMessage}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <StackPanel>
+                                    <TextBlock Text="Dual-band filters (colour cameras)" Style="{StaticResource NightManager_Label}" />
+                                    <TextBlock Text="Subs through a dual-band filter (Hα + [O III]: NBZ, L-eXtreme, ALP-T, Duo, ...) are graded per channel: Hα from the red pixels, [O III] from the greens and blue. Auto goes by the filter's name." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" />
+                                    <ItemsControl ItemsSource="{Binding DualBandFilterRows}" Margin="0,6,0,0">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <DockPanel Margin="0,4,0,0">
+                                                    <ComboBox DockPanel.Dock="Right" Width="190" Height="28" ItemsSource="{x:Static local:DualBandFilterRow.ModeLabels}" SelectedIndex="{Binding ModeIndex}" Margin="16,0,0,0" />
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding Name}" FontSize="13" Foreground="{DynamicResource PrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding Hint}" Style="{StaticResource NightManager_Hint}"
+                                                                   Visibility="{Binding Hint, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding FixedDualBandFilter}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="My colour camera has a dual-band filter in front (no filter wheel)" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Then every light frame without a filter in NINA is graded per channel, Hα and [O III]." Style="{StaticResource NightManager_Hint}" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -780,7 +907,7 @@
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
-                            <StackPanel Visibility="{Binding ShowDevFeatures, Converter={StaticResource NightManager_BoolToVisibility}}">
+                            <StackPanel>
                             <Border Style="{StaticResource NightManager_Row}">
                                 <DockPanel>
                                     <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowEquipment}" VerticalAlignment="Center" Margin="16,0,0,0" />
@@ -796,6 +923,24 @@
                                     <StackPanel>
                                         <TextBlock Text="Move the mount and dome" Style="{StaticResource NightManager_Label}" />
                                         <TextBlock Text="From the phone: unpark, slew, slew and centre, home, tracking, open the dome, polar alignment and starting the sequence. Only tick this if moving the telescope unwatched is safe (cables, roof, pier clearance). Stop and close always work." Style="{StaticResource NightManager_Hint}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowSortRejects}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Move rejected subs" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="From the phone, for a finished night: moves that night's rejected subs into a rejected folder, and Undo puts them back. Only when you press it, never while a sequence is running. Files are renamed on their own drive: nothing is deleted, copied or overwritten, a file open in another program is left alone, and every move is logged on this PC. Marginal subs are never moved. Subs that Target Scheduler grades follow Target Scheduler's verdict." Style="{StaticResource NightManager_Hint}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <TextBox DockPanel.Dock="Right" Width="260" Height="30" VerticalContentAlignment="Center" Text="{Binding RejectedFolderPattern, UpdateSourceTrigger=LostFocus}" />
+                                    <StackPanel>
+                                        <TextBlock Text="Rejected folder" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Empty: a folder called rejected beside the subs. Or a folder name or path, relative to each sub's own folder; {night}, {target} and {filter} are filled in (for example ..\rejected\{filter}). It must be on the same drive as the subs. If your image folder is synced (Syncthing), keep it inside the synced folder so the other side moves the files too; a folder outside it looks like a deletion to the other side." Style="{StaticResource NightManager_Hint}" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -831,6 +976,24 @@
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding ResetSequenceAtDusk}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Reset the sequence at dusk when it finished last night" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="At sunset, a sequence that ran to its end is put back to the top, ready to run again. Never while a sequence is running. For sequences without Target Scheduler." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding CarryLoopProgress}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Carry loop progress over to the next night" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="The finished targets and each loop's count are saved as the sequence runs. After NINA restarts the same night they always come back; ticked, they also come back the next night when the same sequence file is loaded. Steps from other plugins are left alone. Off: the saved progress is cleared when the night ends." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
                         </StackPanel>
                     </Border>
                     </StackPanel>
@@ -851,9 +1014,18 @@
                                 <DockPanel>
                                     <CheckBox DockPanel.Dock="Right" IsChecked="{Binding RemoteObservatory}" VerticalAlignment="Center" Margin="16,0,0,0" />
                                     <StackPanel>
-                                        <TextBlock Text="This is a remote observatory" Style="{StaticResource NightManager_Label}" />
-                                        <TextBlock Text="Tick this if your phone is never on this PC's network (a hosted pier, a site away from home). The home Wi-Fi link is switched off and nothing listens on the network." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
-                                        <TextBlock Text="{Binding LocalLinkStatus}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                        <TextBlock Text="Remote site" Style="{StaticResource NightManager_Label}" />
+                                        <!-- One short line: the section above already explains the link. -->
+                                        <TextBlock Text="{Binding LocalLinkStatus}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding LowBandwidth}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Slow or metered internet" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Tick this on a satellite or mobile connection: while someone watches, live updates go every 5 seconds instead of every second. Alerts and the night's guiding blocks are not affected." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -1164,6 +1336,16 @@
                                         <TextBlock Text="Start NINA when this PC starts" Style="{StaticResource NightManager_Label}" />
                                         <TextBlock Text="{Binding StartupStatus}" Style="{StaticResource NightManager_Hint}" />
                                         <TextBlock Text="Windows has to log on by itself after a restart (automatic sign-in) for this to work unattended. Shared by every NINA on this PC." Style="{StaticResource NightManager_Hint}" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding LauncherAllowRestart}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Allow restarting NINA from the app" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="{Binding RestartStatus}" Style="{StaticResource NightManager_Hint}" />
+                                        <TextBlock Text="For a NINA that has frozen. A small watcher (the Launcher) stays running on this PC. When someone asks from the app, it asks NINA to close, opens it again with the same profile and starts the sequence again if it is safe. Closing NINA drops every equipment connection (tracking, cooling, guiding, the dome), so it only ever happens on request, never by itself. Shared by every NINA on this PC." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>

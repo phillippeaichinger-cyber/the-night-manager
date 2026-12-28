@@ -30,6 +30,15 @@ namespace NightManager.Plugin.Runtime {
         private readonly ConcurrentDictionary<string, string> cameraErrors = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, (string Camera, string CameraId, string Cause)> cameraAlertUploads = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim cameraWake = new(0);
+        /// <summary>ZWO pier cameras run in a helper program, never inside NINA (see PierCamHost).</summary>
+        private PierCamHost pierCamInstance;
+        private PierCamHost pierCam => pierCamInstance ??= new();
+        /// <summary>The last kit error: ZWO pier pictures wait a minute after one (NINA may be reconnecting its camera).</summary>
+        private DateTimeOffset? lastKitErrorAt;
+        private string pierWaitLogged;
+        /// <summary>Per ZWO pier camera: open in the helper, last picture, night pause (see PierTiming).</summary>
+        private readonly ConcurrentDictionary<string, PierGuard> pierGuards = new(StringComparer.Ordinal);
+        private DateTimeOffset pierOpenTriedAt = DateTimeOffset.MinValue;
         private FileStream camerasLock;
         private DateTime cameraAlertFileSeen = DateTime.MinValue;
 
@@ -98,6 +107,8 @@ namespace NightManager.Plugin.Runtime {
             }
             camerasLock?.Dispose();
             camerasLock = null;
+            pierCamInstance?.Dispose();
+            pierCamInstance = null;
         }
 
         private bool TryTakeCamerasLock() {
@@ -119,8 +130,17 @@ namespace NightManager.Plugin.Runtime {
                 return; // not configured, or the plan has no cameras (or the backend hasn't said yet)
             }
             var watched = IsWatched;
+            await PreparePierCamerasAsync(cameras, now, token).ConfigureAwait(false);
             foreach (var camera in cameras) {
                 if (cameraScheduler.Due(camera, now, watched) is not { } reason) {
+                    continue;
+                }
+                if (camera.Kind == CameraSourceKind.Zwo && PierWait(camera, now) is { } wait) {
+                    // Not now: it would overlap the imaging camera's download. Due stays true, so it goes at the next safe tick.
+                    if (pierWaitLogged != wait) {
+                        pierWaitLogged = wait;
+                        NinaLog.Instance.Debug($"Camera \"{camera.Name}\" waits: {wait}.");
+                    }
                     continue;
                 }
                 var cause = reason == CaptureReason.Alert ? cameraScheduler.PendingAlertCause : null;
@@ -168,6 +188,8 @@ namespace NightManager.Plugin.Runtime {
             if (!CameraScheduler.IsKitError(e) || FreshCameraSettings().Count == 0) {
                 return;
             }
+            lastKitErrorAt = DateTimeOffset.UtcNow;
+            PauseZwoPierIfToBlame(lastKitErrorAt.Value, e);
             var cause = string.IsNullOrWhiteSpace(e.Message) ? e.Title : $"{e.Title}: {e.Message}";
             if (OwnsCameras) {
                 cameraScheduler.RaiseAlert(cause, DateTimeOffset.UtcNow, CameraScheduler.IsSafetyAlert(e));
@@ -294,10 +316,16 @@ namespace NightManager.Plugin.Runtime {
             return info is { Connected: true } && !string.IsNullOrWhiteSpace(info.Name) ? [info.Name] : [];
         }
 
-        /// <summary>ZWO cameras plugged into this PC that NINA isn't using, for the options page.</summary>
-        public (IReadOnlyList<string> Names, string Error) ZwoCameraNames() {
-            var cameras = ZwoCameras.List(CamerasInUse(), out var error);
-            return (cameras.Select(c => c.Name).ToList(), error ?? (cameras.Count == 0 ? "No ZWO camera found besides the ones NINA is using." : null));
+        /// <summary>
+        /// ZWO cameras plugged into this PC that NINA isn't using, for the options page (awaited there, never blocking
+        /// NINA's window). Waits at most 5 s for a pier picture already being taken.
+        /// </summary>
+        public async Task<(IReadOnlyList<string> Names, string Error)> ZwoCameraNamesAsync() {
+            var reply = await Task.Run(() => pierCam.AskAsync(new PierCamRequest { Op = "list", InUse = CamerasInUse().ToList() }, TimeSpan.FromSeconds(20),
+                    CancellationToken.None, queueWait: TimeSpan.FromSeconds(5)))
+                .ConfigureAwait(false);
+            var names = reply.Names ?? [];
+            return (names, reply.Error ?? (names.Count == 0 ? "No ZWO camera found besides the ones NINA is using." : null));
         }
 
         /// <summary>Dark at the observatory: between nautical dusk and dawn (the pier needs the darkness setting).</summary>
@@ -313,21 +341,101 @@ namespace NightManager.Plugin.Runtime {
             return hour >= 20 || hour < 6;
         }
 
-        private Task<GrabResult> GrabZwoAsync(CameraSettings settings, CancellationToken token) => Task.Run(() => {
+        /// <summary>Why a ZWO pier picture should wait (the imaging camera is downloading or about to), or null.</summary>
+        private string PierWait(CameraSettings settings, DateTimeOffset now) {
+            var info = camera.GetInfo();
+            var dark = DarkAtObservatory(now);
+            return PierTiming.WaitReason(info?.Connected == true, info?.Connected == true ? info.CameraState.ToString() : null, ImagingExposureEnd(info),
+                lastKitErrorAt, now, PierTiming.Budget(dark, settings.MaxNightExposureSeconds), PierGuardFor(settings.Id));
+        }
+
+        private PierGuard PierGuardFor(string id) => pierGuards.GetOrAdd(id, _ => new PierGuard());
+
+        /// <summary>
+        /// Starts ZWO pier cameras ahead of time, only while NINA's camera is idle (or not connected): ZWO says starting
+        /// a camera affects one that is capturing. Once open, the helper keeps it open all night.
+        /// </summary>
+        private async Task PreparePierCamerasAsync(IReadOnlyList<CameraSettings> cameras, DateTimeOffset now, CancellationToken token) {
+            if (now - pierOpenTriedAt < TimeSpan.FromMinutes(1)) {
+                return;
+            }
+            var info = camera.GetInfo();
+            if (info?.Connected == true && !PierTiming.IsIdle(info.CameraState.ToString())) {
+                return;
+            }
+            foreach (var pier in cameras.Where(c => c.Kind == CameraSourceKind.Zwo && c.Enabled)) {
+                var guard = PierGuardFor(pier.Id);
+                if (guard.CameraOpen || guard.PausedUntil is { } paused && now < paused) {
+                    continue;
+                }
+                pierOpenTriedAt = now;
+                var reply = await pierCam.AskAsync(new PierCamRequest { Op = "open", Name = pier.Address, InUse = CamerasInUse().ToList() },
+                    TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
+                pierGuards[pier.Id] = guard with { CameraOpen = reply.Ok && reply.Opened };
+                if (!reply.Ok) {
+                    NinaLog.Instance.Debug($"Camera \"{pier.Name}\" couldn't start yet: {reply.Error}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// The imaging camera failed right after a ZWO pier picture: stop ZWO pier pictures until morning (12 hours) and
+        /// say so, rather than risk another lost sub.
+        /// </summary>
+        private void PauseZwoPierIfToBlame(DateTimeOffset at, EventItem e) {
+            foreach (var (id, guard) in pierGuards) {
+                if (!PierTiming.FailureFollowsPicture(guard.LastPictureAt, at) || guard.PausedUntil is { } p && p > at) {
+                    continue;
+                }
+                pierGuards[id] = guard with { PausedUntil = at + TimeSpan.FromHours(12) };
+                cameraErrors[id] = "Paused for tonight: the imaging camera had a problem just after a pier picture";
+                NinaLog.Instance.Warning($"ZWO pier camera paused for tonight: \"{e.Title}\" came {(at - guard.LastPictureAt.Value).TotalSeconds:0} s after a pier picture.");
+            }
+        }
+
+        /// <summary>When NINA's running exposure ends (null when it isn't exposing or doesn't say).</summary>
+        private static DateTimeOffset? ImagingExposureEnd(NINA.Equipment.Equipment.MyCamera.CameraInfo info) {
+            if (info is not { Connected: true, IsExposing: true } || info.ExposureEndTime <= DateTime.MinValue.AddDays(1)) {
+                return null;
+            }
+            var end = info.ExposureEndTime.Kind == DateTimeKind.Utc ? info.ExposureEndTime : info.ExposureEndTime.ToUniversalTime();
+            return new DateTimeOffset(end, TimeSpan.Zero);
+        }
+
+        private async Task<GrabResult> GrabZwoAsync(CameraSettings settings, CancellationToken token) {
+            var path = Path.Combine(Path.GetTempPath(), $"nm-pier-{settings.Id}.raw");
             try {
-                var dark = DarkAtObservatory(DateTimeOffset.UtcNow);
+                var now = DateTimeOffset.UtcNow;
+                var dark = DarkAtObservatory(now);
+                var budget = PierTiming.Budget(dark, settings.MaxNightExposureSeconds);
+                var deadline = PierTiming.Deadline(ImagingExposureEnd(camera.GetInfo()), now, budget);
                 var start = zwoExposures.TryGetValue((settings.Id, dark), out var known) ? known : PierExposure.StartMicroseconds(dark, settings.MaxNightExposureSeconds);
-                var frame = ZwoCameras.Capture(settings.Address, CamerasInUse(), start, dark, settings.MaxNightExposureSeconds,
-                    settings.DayGain, settings.NightGain, settings.Width, token);
-                zwoExposures[(settings.Id, dark)] = frame.Microseconds;
-                var small = PierFrame.Process(frame.Pixels, frame.Width, frame.Height, frame.Channels, settings.Width);
-                return GrabResult.Ok(EncodeJpeg(small));
+                var during = ImagingExposureEnd(camera.GetInfo());
+                var reply = await pierCam.AskAsync(new PierCamRequest {
+                    Op = "capture", Name = settings.Address, InUse = CamerasInUse().ToList(), StartMicroseconds = start, Dark = dark,
+                    MaxNightSeconds = settings.MaxNightExposureSeconds, DayGain = settings.DayGain, NightGain = settings.NightGain,
+                    Width = settings.Width, OutputPath = path, DeadlineMilliseconds = (int)deadline.TotalMilliseconds,
+                }, deadline + TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
+                pierGuards[settings.Id] = PierGuardFor(settings.Id) with {
+                    CameraOpen = reply.Opened, LastPictureAt = DateTimeOffset.UtcNow, LastPictureDuringExposureEnding = during,
+                };
+                if (!reply.Ok) {
+                    return GrabResult.Fail(reply.Error ?? "No picture");
+                }
+                zwoExposures[(settings.Id, dark)] = reply.Microseconds;
+                var pixels = await File.ReadAllBytesAsync(path, token).ConfigureAwait(false);
+                if (pixels.Length != reply.Width * reply.Height * reply.Channels) {
+                    return GrabResult.Fail("The picture came back the wrong size");
+                }
+                return GrabResult.Ok(EncodeJpeg(new PierFrame.Result(pixels, reply.Width, reply.Height, reply.Channels, 0, 0)));
             } catch (OperationCanceledException) {
                 throw;
             } catch (Exception ex) {
                 return GrabResult.Fail(ex.Message);
+            } finally {
+                try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
-        }, token);
+        }
 
         /// <summary>The processed frame as a JPEG, in memory only (the pixels are dropped as soon as it's sent).</summary>
         private static byte[] EncodeJpeg(PierFrame.Result frame) {
