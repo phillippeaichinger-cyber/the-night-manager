@@ -237,7 +237,16 @@ namespace NightManager.Plugin.Runtime {
 
         public event EventHandler<PairingProgress> PairingProgressChanged;
 
-        public static string PluginVersion => typeof(NightManagerService).Assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version ?? "0.0.0.0";
+        /// <summary>
+        /// The release this build belongs to, as it is reported to the service and compared with "what's out":
+        /// a.b.c.0 from the NINA 3.2 build, a.b.c.1 from the NINA 3.3 build (Plugin.props). NINA's own plugin list
+        /// shows <see cref="ListedVersion"/>, which is on a separate line for NINA 3.3.
+        /// </summary>
+        public static string PluginVersion => NightManager.Core.Updates.PluginUpdates.ReleaseVersion(
+            typeof(NightManagerService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().FirstOrDefault(a => a.Key == "ReleaseVersion")?.Value, ListedVersion);
+
+        /// <summary>The version NINA's plugin list shows for this build (the assembly's file version).</summary>
+        public static string ListedVersion => typeof(NightManagerService).Assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version ?? "0.0.0.0";
 
         /// <summary>%LOCALAPPDATA%\NINA\NightManager: installation settings and the shared credential.</summary>
         private string RootDirectory => Path.Combine(CoreUtil.APPLICATIONTEMPPATH, "NightManager");

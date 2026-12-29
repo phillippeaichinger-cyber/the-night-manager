@@ -46,8 +46,9 @@ public static class SequenceCodes {
     public static StartupInventory ForUpload(this StartupInventory inventory) => !inventory.LauncherEnabled ? SwitchedOff : inventory with {
         Profiles = inventory.Profiles.Select(p => p with { SequenceFolder = null, TemplatesFolder = null }).ToList(),
         Sequences = inventory.Sequences.Select(s => s with { Path = Code(s.Path) }).ToList(),
-        // Shown by the app only when NINA wasn't found (so the owner sees where it was looked for).
-        NinaPath = inventory.NinaFound ? FileName(inventory.NinaPath) : inventory.NinaPath,
+        // The program's file name only, found or not: where it was looked for stays on this PC (its own Startup
+        // page shows it).
+        NinaPath = FileName(inventory.NinaPath),
     };
 
     /// <summary>A plan as it is sent: every sequence named by its code.</summary>

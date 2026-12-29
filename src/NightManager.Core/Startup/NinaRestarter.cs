@@ -69,7 +69,7 @@ public sealed class NinaRestarter {
     public async Task<RestartProgress> RunAsync(Inputs input, Func<RestartProgress, CancellationToken, Task<RestartRequest?>> report, CancellationToken token) {
         var request = input.Request;
         var id = request.ProfileId;
-        RestartProgress Step(string phase, string? message = null) => new() { Id = request.Id, ProfileId = id, Phase = phase, Message = message };
+        RestartProgress Step(string phase, string? message = null) => new() { Id = request.Id, ProfileId = id, Phase = phase, Message = global::NightManager.Core.Privacy.PathScrubber.Scrub(message) }; // no folder of this PC in what is sent
         async Task<RestartProgress> Final(string phase, string message) {
             var step = Step(phase, message);
             log.Info($"Restart {request.Id}: {phase}: {message}");
@@ -85,7 +85,7 @@ public sealed class NinaRestarter {
         }
         if (!input.Inventory.NinaFound) {
             // Never close what can't be opened again.
-            return await Final(RestartPhases.Refused, $"NINA wasn't found at {input.Inventory.NinaPath}, so it couldn't be opened again. Nothing was closed.");
+            return await Final(RestartPhases.Refused, "NINA wasn't found where the plugin's Startup page says it is, so it couldn't be opened again. Nothing was closed.");
         }
         var profile = input.Inventory.Profiles.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
         if (profile is null) {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.7 / 2.6.0 (29 Dec 2026)
+
+- **Two version lines.** The NINA 3.2 build is 2.5.7 and stays on 2.5.x. The NINA 3.3 build is 2.6.0, on its own 2.6.x line, and needs NINA 3.3.0.1060 or later. Both are the same source, built from one tag.
+- **Disks are sent as drive letters only.** The image folder is sent as its drive letter ("D:"), or as "Network share" for a network folder; the folder itself is no longer sent. Volume labels and the server and share names of network folders are no longer sent.
+- **A missing script is named by its file name.** The readiness check no longer sends the script's folder or its arguments.
+- **Startup helper:** the NINA program is named by its file name, also when it was not found, and the "NINA wasn't found" messages no longer say where it was looked for.
+- **Home Wi-Fi link:** a restart that was waiting for the network to settle no longer opens the listener after the plugin has stopped or the profile has changed.
+
 ## 2.5.6 (29 Dec 2026)
 
 - **Every remote action is off until you tick it.** On a new install the phone can change nothing on the PC: abort, pause and finish, plans from the app, stop guiding, park, roof, camera, safe shutdown, equipment, moving and sorting rejects each have a tick in the options, per NINA profile, shown again when you pair. Installs from before 2.5.6 keep the choices they had and see a notice, in NINA and at the top of the options page, until that page has been opened. The plugin's phone-dependent sequence items show a warning in NINA while their tick is off.

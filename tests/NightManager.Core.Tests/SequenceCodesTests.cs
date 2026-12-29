@@ -47,7 +47,8 @@ public class SequenceCodesTests {
         // The PC's own copy is untouched: the Launcher still has the real files.
         Assert.That(Inventory().Sequences[0].Path, Is.EqualTo(Loop));
         // Only when NINA wasn't found does the app show where it was looked for.
-        Assert.That(Inventory(ninaFound: false).ForUpload().NinaPath, Does.EndWith("NINA.exe").And.Contain("Apps"));
+        // Not found either: the file name only. Where it was looked for is shown on the PC itself.
+        Assert.That(Inventory(ninaFound: false).ForUpload().NinaPath, Is.EqualTo("NINA.exe"));
     }
 
     [Test]

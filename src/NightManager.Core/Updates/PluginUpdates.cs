@@ -38,6 +38,12 @@ public static class PluginUpdates {
         return true;
     }
 
+    /// <summary>
+    /// The release number a build reports: the one stamped into it when that reads as a version, else the version
+    /// NINA lists it under (a build made without the stamp).
+    /// </summary>
+    public static string ReleaseVersion(string? stamped, string listed) => TryParseVersion(stamped, out _) ? stamped!.Trim() : listed;
+
     /// <summary>True when <paramref name="latest"/> is a higher version than <paramref name="own"/>. Junk is never newer.</summary>
     public static bool IsNewer(string? latest, string? own) =>
         TryParseVersion(latest, out var l) && (!TryParseVersion(own, out var o) || l > o);

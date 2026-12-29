@@ -12,8 +12,8 @@
 #   NightManager-<version>-NINA<3.x>-manager.zip   the same files without the folder, for NINA's plugin manager
 #   SHA256SUMS.txt                                 checksums of the four archives
 #
-# Versions: Plugin.props holds the version of the NINA 3.2 build (a.b.c.0); the NINA 3.3 build of the same source
-# is a.b.c.1. The archives and the release tag (v<a.b.c>) carry a.b.c.
+# Versions: Plugin.props holds both lines: Version, the NINA 3.2 build (a.b.c.0), and Nina33Version, the NINA 3.3
+# build on its own higher line. The archives and the release tag (v<a.b.c>) carry the NINA 3.2 line's a.b.c.
 #
 # The build is a release build (ContinuousIntegrationBuild): no folder of the building machine ends up in the
 # files, and the source commit is stamped into each assembly's informational version.
@@ -36,6 +36,10 @@ done
 VERSION="$(sed -n 's:.*<Version Condition=[^>]*>\([0-9][0-9.]*\)</Version>.*:\1:p' "$PLUGIN/Plugin.props" | head -1)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.0$ ]] || { echo "Plugin.props: the version must be a.b.c.0 (found '$VERSION')." >&2; exit 1; }
 SHORT="${VERSION%.0}"
+VERSION33="$(sed -n 's:.*<Nina33Version>\([0-9][0-9.]*\)</Nina33Version>.*:\1:p' "$PLUGIN/Plugin.props" | head -1)"
+[[ "$VERSION33" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.0$ ]] || { echo "Plugin.props: Nina33Version must be a.b.c.0 (found '$VERSION33')." >&2; exit 1; }
+# The NINA 3.3 line must rank above the NINA 3.2 line, or NINA 3.3 would be offered the wrong build.
+[[ "$(printf '%s\n%s\n' "$VERSION" "$VERSION33" | sort -V | tail -1)" == "$VERSION33" && "$VERSION" != "$VERSION33" ]] || { echo "Plugin.props: Nina33Version ($VERSION33) must be higher than Version ($VERSION)." >&2; exit 1; }
 SUFFIX=""; [[ "$CHANNEL" == dev ]] && SUFFIX="-dev"
 
 # The commit the files are built from, and its time for the archive entries (the same source gives the same dates).
@@ -77,7 +81,8 @@ run_tests() {   # run_tests <project folder> <NINA version> [more dotnet test ar
 ZIPS=()
 FAILED=()
 for T in 3.2 3.3; do
-    echo "==> NINA $T, $CHANNEL channel, ${COMMIT:-no commit known}"
+    case $T in 3.2) LISTED="$VERSION" ;; 3.3) LISTED="$VERSION33" ;; esac
+    echo "==> NINA $T, plugin $LISTED, $CHANNEL channel, ${COMMIT:-no commit known}"
     # Always compiled afresh from the sources checked out: nothing left in bin/ or obj/ by an earlier build is reused.
     dotnet build "$PLUGIN/NightManager.slnx" "${RELEASE[@]}" -p:NinaTarget=$T --no-incremental -nologo -v quiet -clp:ErrorsOnly
     # Every test pass runs, for both NINA versions, before a failure stops the script: one run shows all of them.

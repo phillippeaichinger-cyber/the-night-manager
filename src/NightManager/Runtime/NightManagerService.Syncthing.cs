@@ -198,8 +198,10 @@ namespace NightManager.Plugin.Runtime {
                     storageState = null;
                     return;
                 }
-                var drives = Drives(folder);
-                storageState = new StorageState { Path = folder, FreeBytes = free, TotalBytes = total, SessionBytes = Interlocked.Read(ref sessionBytes), Drives = drives };
+                // Only the drive letter (or "Network share") and sizes are kept: the folder, volume labels and share
+                // names never leave this method (StorageReport).
+                storageState = StorageReport.State(folder, free, total, Interlocked.Read(ref sessionBytes), Drives(folder));
+                var drives = storageState.Drives;
                 EnqueueAll(storageWatch.ObserveSystem(drives.FirstOrDefault(d => d.System), now));
                 var dawn = nightState?.AstronomicalDawn;
                 var nightLeft = dawn is { } d && d > now ? d - now : (TimeSpan?)null;
@@ -212,19 +214,17 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>Every local disk and mapped network drive on the PC, marking the image and Windows drives.</summary>
-        private static IReadOnlyList<DriveSpace> Drives(string imageFolder) {
+        private static IReadOnlyList<DriveFacts> Drives(string imageFolder) {
             var imageRoot = SafeRoot(imageFolder);
             var systemRoot = SafeRoot(Environment.SystemDirectory);
-            var list = new List<DriveSpace>();
+            var list = new List<DriveFacts>();
             foreach (var drive in DriveInfo.GetDrives()) {
                 try {
                     if (drive.DriveType is not (DriveType.Fixed or DriveType.Network) || !drive.IsReady || drive.TotalSize <= 0) {
                         continue;
                     }
-                    var name = drive.Name.TrimEnd('\\');
-                    list.Add(new DriveSpace {
-                        Name = name,
-                        Label = string.IsNullOrWhiteSpace(drive.VolumeLabel) ? null : drive.VolumeLabel,
+                    list.Add(new DriveFacts {
+                        Name = drive.Name,
                         FreeBytes = drive.AvailableFreeSpace,
                         TotalBytes = drive.TotalSize,
                         Images = string.Equals(drive.Name, imageRoot, StringComparison.OrdinalIgnoreCase),
@@ -237,9 +237,9 @@ namespace NightManager.Plugin.Runtime {
             }
             // The image folder on a network share (\\nas\astro) isn't a drive letter: add it so it's shown.
             if (imageFolder.StartsWith(@"\\", StringComparison.Ordinal) && !list.Any(d => d.Images) && FreeSpace(imageFolder, out var free, out var total)) {
-                list.Add(new DriveSpace { Name = imageRoot?.TrimEnd('\\') ?? imageFolder, FreeBytes = free, TotalBytes = total, Images = true, Network = true });
+                list.Add(new DriveFacts { Name = imageFolder, FreeBytes = free, TotalBytes = total, Images = true, Network = true });
             }
-            return list.OrderByDescending(d => d.Images).ThenByDescending(d => d.System).ThenBy(d => d.Name).ToList();
+            return list;
         }
 
         private static string SafeRoot(string path) {

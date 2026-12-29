@@ -88,7 +88,8 @@ public static class ReadinessCheck {
         foreach (var script in input.MissingScripts) {
             items.Add(new ReadinessItem {
                 Key = "scripts", Status = ReadinessStatus.Problem, Title = "A script the sequence runs is missing",
-                Detail = script,
+                // The file's name only, whatever was handed in: never its folder or its arguments.
+                Detail = global::NightManager.Core.Privacy.LocalPaths.ScriptFileName(script),
             });
         }
 

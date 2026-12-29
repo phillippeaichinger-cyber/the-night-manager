@@ -205,7 +205,10 @@ public class RestartNinaTests {
         Beat(Left, 100);
         host.Run(100, Left);
         Assert.That((await Restart(allow: false)).Phase, Is.EqualTo(RestartPhases.Refused));
-        Assert.That((await Restart(inventory: Inventory(ninaFound: false))).Phase, Is.EqualTo(RestartPhases.Refused));
+        var notFound = await Restart(inventory: Inventory(ninaFound: false) with { NinaPath = @"D:\Astro Data\Tools\NINA.exe" });
+        Assert.That(notFound.Phase, Is.EqualTo(RestartPhases.Refused));
+        // What is sent says so without the place it was looked for.
+        Assert.That(notFound.Message, Does.StartWith("NINA wasn't found").And.Not.Contain(@":\").And.Not.Contain(@"\\").And.Not.Contain("Astro Data"));
         Assert.That((await Restart(request: new RestartRequest { Id = "old", ProfileId = Left, ExpiresAt = host.Now.AddMinutes(-1) })).Phase, Is.EqualTo(RestartPhases.Refused));
         Assert.That(host.CloseAsked, Is.Empty);
         Assert.That(host.Alive(100), Is.True);

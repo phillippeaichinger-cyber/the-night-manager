@@ -100,8 +100,13 @@ plugins' data (Target Scheduler, for example) are never behind the paywall.
 - **Each with its own switch:** pictures from pier cameras you add in the options (none unless you add one); Target
   Scheduler's projects, plan and history (the *Target Scheduler* tick); the loaded sequence and NINA's list of
   instructions (only with *Plans from the app* ticked).
-- **Only with the Startup helper on:** the names of this PC's NINA profiles and saved sequence files, so the app can
-  offer its choices. Off: the service is told only that it is off, which also replaces what an earlier version sent.
+- **Disks:** drive letters with their free and total space, and which one holds the images and which Windows. A
+  network folder is called "Network share". Never a folder, a volume label, or a server or share name.
+- **A missing script** the sequence runs is named in the readiness check by its file name only, without its folder
+  or its arguments.
+- **With Syncthing linked:** its folders (IDs and labels) and devices (IDs and names), with their sync state.
+- **Only with the Startup helper on:** the names of this PC's NINA profiles and saved sequence files, and the NINA
+  program's file name, so the app can offer its choices. Never the folders they are in. Off: the service is told only that it is off, which also replaces what an earlier version sent.
 - **Only with a tick:** the PC's network card address (MAC) and local addresses, with *Let an Observatory Guard wake
   this PC* or the home Wi-Fi link.
 - **Around a failure:** NINA's warning and error log lines of those minutes, with folder paths cut to the file name
@@ -111,6 +116,8 @@ plugins' data (Target Scheduler, for example) are never behind the paywall.
   results and status texts.
 - **Saved sequence files** are listed as a short code and the file name, never the full path; the plugin looks the
   code up in its own list to open one.
+- **Only with the start-sequence tick on** (*Allow starting the sequence from the app*): saved sequences are also
+  listed by their path inside NINA's sequence folder, so the names of subfolders there are sent ("Winter/M31.json").
 - **Syncthing:** the API key is read from Syncthing's own file only when you press the button for it.
 - **Never sent:** FITS or XISF files.
 - **Beta research data:** during the beta, focus runs, star measurements, temperatures and equipment
@@ -154,8 +161,9 @@ How a release is made: the source is pushed to `main`; once `ci.yml` is green on
 `va.b.c`; `release.yml` checks the tag against `Plugin.props`, builds, tests and packs from the tag and publishes the
 archives with `SHA256SUMS.txt`. Nothing is built anywhere else and uploaded. Tags are never moved.
 
-Versions: `Plugin.props` holds the version of the NINA 3.2 build, always `a.b.c.0`. The NINA 3.3 build of the same
-source is `a.b.c.1`. The tag is `va.b.c`. Each assembly's informational version ends with the commit it was built from.
+Versions: `Plugin.props` holds two lines. `Version` is the NINA 3.2 build, always `a.b.c.0` (the 2.5.x line);
+`Nina33Version` is the NINA 3.3 build on its own higher line (2.6.x), with NINA 3.3.0.1060 as its minimum. Both are
+built from the same commit; the tag is `va.b.c` of the NINA 3.2 line. Each assembly's informational version ends with the commit it was built from.
 
 The licence texts of the libraries shipped alongside (LibVLC, LibVLCSharp, the .NET libraries) are in `licenses/` and
 go into every archive; `THIRD-PARTY-NOTICES.txt` says which applies to what.

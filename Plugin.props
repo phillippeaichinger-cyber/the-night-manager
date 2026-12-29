@@ -3,12 +3,20 @@
   <PropertyGroup>
     <PluginId>565D34C2-73CD-436B-8735-E2E9F98E8AFC</PluginId>
     <!--
-      One version line for both builds. Written here: the version of the NINA 3.2 build, always a.b.c.0.
-      The NINA 3.3 build of the same source is a.b.c.1 (NINA's plugin list needs a different version per build).
-      Archives and the release tag (v<a.b.c>) carry a.b.c. build/package.sh and release.yml rely on this.
+      Two version lines, one per NINA major, both written here and released together from one commit and one tag.
+        Version        the NINA 3.2 build, always a.b.c.0 (the 2.5.x line). It is also the release's own number:
+                       the tag is v<a.b.c>, the archives carry a.b.c, and the release notice is a.b.c.
+        Nina33Version  the NINA 3.3 build, on its own higher line (2.6.x), so NINA's plugin list never offers a
+                       NINA 3.2 build to NINA 3.3 or the other way round. Raise both for every release.
+      NmReleaseVersion is the release's number as each build reports it to the service (a.b.c.0 from the NINA 3.2
+      build, a.b.c.1 from the NINA 3.3 build), so "is a newer one out" is asked on one line for both.
+      build/package.sh, release.yml and tools/make-nina-manifests.py read these lines.
     -->
-    <Version Condition="'$(Version)' == ''">2.5.6.0</Version>
-    <Version Condition="'$(NinaTarget)' == '3.3' and $(Version.EndsWith('.0'))">$(Version.Substring(0, $(Version.LastIndexOf('.')))).1</Version>
+    <Version Condition="'$(Version)' == ''">2.5.7.0</Version>
+    <Nina33Version>2.6.0.0</Nina33Version>
+    <NmReleaseVersion>$(Version)</NmReleaseVersion>
+    <NmReleaseVersion Condition="'$(NinaTarget)' == '3.3' and $(Version.EndsWith('.0'))">$(Version.Substring(0, $(Version.LastIndexOf('.')))).1</NmReleaseVersion>
+    <Version Condition="'$(NinaTarget)' == '3.3'">$(Nina33Version)</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <Title Condition="'$(NmChannel)' != 'dev'">The Night Manager</Title>
@@ -34,6 +42,7 @@
     <AssemblyAttribute Include="System.Runtime.InteropServices.GuidAttribute"><_Parameter1>$(PluginId)</_Parameter1></AssemblyAttribute>
     <AssemblyAttribute Include="System.Runtime.InteropServices.ComVisibleAttribute"><_Parameter1>false</_Parameter1></AssemblyAttribute>
     <AssemblyMetadata Include="MinimumApplicationVersion" Value="$(MinimumNinaVersion)" />
+    <AssemblyMetadata Include="ReleaseVersion" Value="$(NmReleaseVersion)" />
     <AssemblyMetadata Include="License" Value="$(PluginLicense)" />
     <AssemblyMetadata Include="LicenseURL" Value="$(PluginLicenseUrl)" />
     <AssemblyMetadata Include="Repository" Value="$(RepositoryUrl)" />

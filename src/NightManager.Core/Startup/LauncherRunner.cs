@@ -113,7 +113,7 @@ public sealed class LauncherRunner {
         };
 
         if (!input.Inventory.NinaFound) {
-            var missing = Status("failed", $"NINA wasn't found at {input.Inventory.NinaPath}. Set its location in the plugin's Startup options.");
+            var missing = Status("failed", "NINA wasn't found where the plugin's Startup page says it is. Set its location in the plugin's Startup options.");
             await ReportAsync(missing, token);
             return new Result(missing, steps, usedCache);
         }
@@ -250,7 +250,12 @@ public sealed class LauncherRunner {
         var key = credential();
         if (key is null) return;
         try {
-            await transport.PostJsonAsync(StatusPath, NmJson.Serialize(status), key, token);
+            // No folder of this PC goes with a status: every text in it is cut to file names first.
+            var sent = status with {
+                Message = global::NightManager.Core.Privacy.PathScrubber.Scrub(status.Message),
+                Instances = status.Instances.Select(i => i with { Note = global::NightManager.Core.Privacy.PathScrubber.Scrub(i.Note) }).ToList(),
+            };
+            await transport.PostJsonAsync(StatusPath, NmJson.Serialize(sent), key, token);
         } catch (Exception ex) when (ex is not OperationCanceledException) {
             log.Info($"Launcher: status not sent ({ex.Message}).");
         }

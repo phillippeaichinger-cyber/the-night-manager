@@ -1,6 +1,7 @@
 using System.IO;
 using System.Globalization;
 using NightManager.Core.Contracts;
+using NightManager.Core.Privacy;
 using NightManager.Core.Cameras;
 using NightManager.Core.Readiness;
 
@@ -136,7 +137,8 @@ namespace NightManager.Plugin.Runtime {
                 SequenceRunning = sequenceState.Running,
                 Waiting = sequenceState.Waiting,
                 Power = power,
-                MissingScripts = power.Scripts.Where(ScriptMissing).ToList(),
+                // By file name only: no folder and no arguments leave the PC (LocalPaths).
+                MissingScripts = power.Scripts.Where(ScriptMissing).Select(LocalPaths.ScriptFileName).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
                 FreeBytes = storageState?.FreeBytes,
                 NeededBytes = subsTonight > 0 && subBytes > 0 ? subsTonight * subBytes : null,
                 SchedulerInstalled = TargetSchedulerBridge.IsInstalled,

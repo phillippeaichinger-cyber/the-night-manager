@@ -1,7 +1,7 @@
 # Publishes a release from a tag: the archives are built here, from the tagged commit, by build/package.sh.
 #
-# Tag and versions: Plugin.props holds the version of the NINA 3.2 build, a.b.c.0; the NINA 3.3 build of the same
-# source is a.b.c.1. The tag is v<a.b.c> (v<a.b.c>.0 is accepted as the same thing). A tag that does not match
+# Tag and versions: Plugin.props holds both lines: Version, the NINA 3.2 build (a.b.c.0), and Nina33Version, the
+# NINA 3.3 build on its own higher line. The tag is v<a.b.c> of the NINA 3.2 line (v<a.b.c>.0 is accepted as the same thing). A tag that does not match
 # Plugin.props stops the run before anything is built.
 name: Release
 on:
@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       version: ${{ steps.version.outputs.version }}
+      version33: ${{ steps.version.outputs.version33 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The tag must match Plugin.props
@@ -35,8 +36,13 @@ jobs:
           if [[ "$TAG" != "v$short" && "$TAG" != "v$full" ]]; then
             echo "Tag $TAG does not match Plugin.props ($full): expected v$short." >&2; exit 1
           fi
+          full33="$(sed -n 's:.*<Nina33Version>\([0-9][0-9.]*\)</Nina33Version>.*:\1:p' Plugin.props | head -1)"
+          if [[ ! "$full33" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.0$ ]]; then
+            echo "Plugin.props: Nina33Version must be a.b.c.0 (found '$full33')." >&2; exit 1
+          fi
           echo "version=$short" >> "$GITHUB_OUTPUT"
-          echo "Releasing $short: NINA 3.2 build $short.0, NINA 3.3 build $short.1, from $GITHUB_SHA"
+          echo "version33=${full33%.0}" >> "$GITHUB_OUTPUT"
+          echo "Releasing $short: NINA 3.2 build $full, NINA 3.3 build $full33, from $GITHUB_SHA"
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           global-json-file: global.json
@@ -83,13 +89,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.build.outputs.version }}
+          VERSION33: ${{ needs.build.outputs.version33 }}
         run: |
           cd release
           sha256sum -c SHA256SUMS.txt
           notes="The Night Manager plugin for NINA, version $VERSION. Built by this repository's Release workflow from tag $TAG (commit $GITHUB_SHA).
 
           - **NightManager-NINA3.2.zip**: NINA 3.2 (the current release). Most people want this one. Plugin version $VERSION.0.
-          - **NightManager-NINA3.3.zip**: NINA 3.3 nightlies. Plugin version $VERSION.1.
+          - **NightManager-NINA3.3.zip**: NINA 3.3 nightlies. Plugin version $VERSION33.0.
           - The two -manager.zip files are the same plugin as NINA's plugin manager installs it.
           - SHA256SUMS.txt lists the checksums of the four archives.
 

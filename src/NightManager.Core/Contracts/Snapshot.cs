@@ -161,7 +161,7 @@ public sealed record SyncthingFolder {
 }
 
 public sealed record StorageState {
-    /// <summary>NINA's image folder.</summary>
+    /// <summary>Where NINA saves images, as a drive letter ("D:") or "Network share": never the folder itself.</summary>
     public required string Path { get; init; }
     public long FreeBytes { get; init; }
     public long TotalBytes { get; init; }
@@ -172,9 +172,8 @@ public sealed record StorageState {
 }
 
 public sealed record DriveSpace {
-    /// <summary>e.g. "C:" or "\\nas\astro".</summary>
+    /// <summary>A drive letter ("C:") or "Network share": never a volume label, a server or a share name.</summary>
     public required string Name { get; init; }
-    public string? Label { get; init; }
     public long FreeBytes { get; init; }
     public long TotalBytes { get; init; }
     /// <summary>NINA saves images here.</summary>
@@ -182,6 +181,35 @@ public sealed record DriveSpace {
     /// <summary>Windows is installed here.</summary>
     public bool System { get; init; }
     public bool Network { get; init; }
+}
+
+/// <summary>One disk as the PC sees it, before anything is cut for sending.</summary>
+public sealed record DriveFacts {
+    /// <summary>The drive as Windows names it ("D:"), or the network folder for a share with no letter.</summary>
+    public required string Name { get; init; }
+    public long FreeBytes { get; init; }
+    public long TotalBytes { get; init; }
+    public bool Images { get; init; }
+    public bool System { get; init; }
+    public bool Network { get; init; }
+}
+
+/// <summary>Builds what is sent about storage: sizes, drive letters and which drive is which. Nothing else.</summary>
+public static class StorageReport {
+    public static DriveSpace Drive(DriveFacts drive) => new() {
+        Name = global::NightManager.Core.Privacy.LocalPaths.DriveName(drive.Name),
+        FreeBytes = drive.FreeBytes, TotalBytes = drive.TotalBytes, Images = drive.Images, System = drive.System,
+        Network = drive.Network || global::NightManager.Core.Privacy.LocalPaths.IsNetworkPath(drive.Name),
+    };
+
+    /// <summary>The image drive first, then the Windows drive, then by letter.</summary>
+    public static IReadOnlyList<DriveSpace> Drives(IEnumerable<DriveFacts> drives) =>
+        drives.Select(Drive).OrderByDescending(d => d.Images).ThenByDescending(d => d.System).ThenBy(d => d.Name, StringComparer.Ordinal).ToList();
+
+    public static StorageState State(string imageFolder, long freeBytes, long totalBytes, long sessionBytes, IEnumerable<DriveFacts> drives) => new() {
+        Path = global::NightManager.Core.Privacy.LocalPaths.DriveRoot(imageFolder) ?? "Image drive",
+        FreeBytes = freeBytes, TotalBytes = totalBytes, SessionBytes = sessionBytes, Drives = Drives(drives),
+    };
 }
 
 public sealed record PhoneState {

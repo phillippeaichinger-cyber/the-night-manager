@@ -299,6 +299,19 @@ public class LauncherRunnerTests {
     };
 
     [Test]
+    public async Task WhenNinaIsNotFoundTheStatusSentHasNoPathInIt() {
+        var server = new Server { Plan = TwinPlan() };
+        var inputs = Inputs();
+        inputs = inputs with { Inventory = inputs.Inventory with { NinaFound = false, NinaPath = @"D:\Astro Data\Tools\NINA.exe" } };
+        var result = await new LauncherRunner(new Host(), server, () => credential, Path.Combine(root, "plan.json")).RunAsync(inputs, CancellationToken.None);
+
+        Assert.That(result.Status.Phase, Is.EqualTo("failed"));
+        var sent = NmJson.Serialize(server.Statuses.Last());
+        Assert.That(server.Statuses.Last().Message, Does.StartWith("NINA wasn't found"));
+        Assert.That(sent, Does.Not.Contain(@":\").And.Not.Contain(@"\\").And.Not.Contain("Astro Data").And.Not.Contain("Tools"));
+    }
+
+    [Test]
     public async Task ABootStartsTheMasterThenTheOtherAMinuteLaterAndReportsEachStep() {
         var host = new Host();
         var server = new Server { Plan = TwinPlan() };

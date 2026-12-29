@@ -7,10 +7,10 @@
     <RootNamespace>NightManager.Core</RootNamespace>
     <AssemblyName>NightManager.Core</AssemblyName>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <!-- The plugin's version, read from Plugin.props (its first Version line; a.b.c.1 for the NINA 3.3 build, as there). -->
+    <!-- The plugin's version, read from Plugin.props (its first Version line; Nina33Version for the NINA 3.3 build, as there). -->
     <NmPluginProps>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../Plugin.props'))</NmPluginProps>
     <Version>$([System.Text.RegularExpressions.Regex]::Match($(NmPluginProps), '&gt;(\d+\.\d+\.\d+\.\d+)&lt;/Version&gt;').Groups.get_Item(1).Value)</Version>
-    <Version Condition="'$(NinaTarget)' == '3.3' and $(Version.EndsWith('.0'))">$(Version.Substring(0, $(Version.LastIndexOf('.')))).1</Version>
+    <Version Condition="'$(NinaTarget)' == '3.3'">$([System.Text.RegularExpressions.Regex]::Match($(NmPluginProps), '&lt;Nina33Version&gt;(\d+\.\d+\.\d+\.\d+)&lt;/Nina33Version&gt;').Groups.get_Item(1).Value)</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
   </PropertyGroup>

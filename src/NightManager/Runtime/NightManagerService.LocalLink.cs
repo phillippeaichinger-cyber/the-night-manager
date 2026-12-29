@@ -45,7 +45,7 @@ namespace NightManager.Plugin.Runtime {
         private readonly object localFramesGate = new();
         private readonly List<(string Id, BitmapSource Image)> localFrames = [];
         private (string Id, byte[] Jpeg)? localPreview;
-        private Timer localRestartDebounce;
+        private NightManager.Core.LocalLink.RestartDebounce localRestartDebounce;
 
         /// <summary>For the options page: what the local link is doing.</summary>
         public string LocalLinkStatus =>
@@ -97,9 +97,15 @@ namespace NightManager.Plugin.Runtime {
             var merged = (current with { LocalLinkEnabled = enabled }).Normalized();
             merged.Save(InstallationSettingsPath);
             Installation = merged;
-            StopLocalLink();
-            StartLocalLink();
-            sync?.Wake();
+            // Saved either way. The listener itself only changes while the plugin is started, and never in the middle
+            // of a start or stop.
+            lock (lifecycleGate) {
+                if (started) {
+                    StopLocalLink();
+                    StartLocalLink();
+                    sync?.Wake();
+                }
+            }
             StatusChanged?.Invoke(this, EventArgs.Empty);
         }
 
@@ -125,6 +131,10 @@ namespace NightManager.Plugin.Runtime {
                 localLink = server;
                 localPublisher = new LivePublisher(server) { KeepAlive = LiveKeepAlive, History = RecentGuiding, Dithers = RecentDithers, Extras = LocalExtras };
                 localLiveTimer = new Timer(_ => PublishLocalLive(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+                // A network change restarts the listener five seconds later, and only while the plugin is started:
+                // stopping (shutdown, a profile switch) drops a waiting restart, and one that is already due checks
+                // again under the lifecycle lock.
+                localRestartDebounce ??= new NightManager.Core.LocalLink.RestartDebounce(TimeSpan.FromSeconds(5), () => started, RestartLocalLinkAfterNetworkChange, lifecycleGate);
                 NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
             } catch (Exception ex) {
                 NinaLog.Instance.Warning($"Local link not started: {ex.Message}");
@@ -134,6 +144,8 @@ namespace NightManager.Plugin.Runtime {
 
         private void StopLocalLink() {
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+            // A restart waiting for the network to settle must not fire after this: it would open the listener again.
+            localRestartDebounce?.Cancel();
             localLiveTimer?.Dispose();
             localLiveTimer = null;
             localLink?.Dispose();
@@ -145,14 +157,16 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
+        private void RestartLocalLinkAfterNetworkChange() {
+            StopLocalLink();
+            StartLocalLink();
+            sync?.Wake(); // tell the server the new addresses
+        }
+
         /// <summary>The PC joined or left a network (Wi-Fi reconnect, new address): start again on what's there now.</summary>
         private void OnNetworkAddressChanged(object sender, EventArgs e) {
-            localRestartDebounce?.Dispose();
-            localRestartDebounce = new Timer(_ => {
-                StopLocalLink();
-                StartLocalLink();
-                sync?.Wake(); // tell the server the new addresses
-            }, null, TimeSpan.FromSeconds(5), Timeout.InfiniteTimeSpan);
+            // Five seconds for the network to settle. Never after the plugin has stopped (RestartDebounce).
+            localRestartDebounce?.Request();
         }
 
         /// <summary>PC-wide: a slow or metered connection sends live updates every 5 s.</summary>
