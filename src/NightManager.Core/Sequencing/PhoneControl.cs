@@ -11,6 +11,8 @@ namespace NightManager.Core.Sequencing;
 public sealed class PhoneControl {
     private readonly ConcurrentDictionary<string, (PhonePrompt Prompt, TaskCompletionSource<string> Answer)> prompts = new();
     private readonly ConcurrentDictionary<string, (PhoneAlarm Alarm, TaskCompletionSource Acknowledged)> alarms = new();
+    /// <summary>Questions the phone cannot answer (its answers are off on this PC): waited for here, never shown there with a button.</summary>
+    private readonly ConcurrentDictionary<string, bool> unanswerable = new();
     private readonly TimeProvider time;
     private volatile bool paused;
     private volatile bool finishRequested;
@@ -34,13 +36,15 @@ public sealed class PhoneControl {
         Paused = paused,
         HoldingAtPause = Volatile.Read(ref holding) > 0,
         FinishRequested = finishRequested,
-        Prompts = prompts.Values.Select(p => p.Prompt).OrderBy(p => p.AskedAt).ToList(),
+        Prompts = prompts.Values.Select(p => p.Prompt).Where(p => !unanswerable.ContainsKey(p.Id)).OrderBy(p => p.AskedAt).ToList(),
         Alarms = alarms.Values.Select(a => a.Alarm).OrderBy(a => a.RaisedAt).ToList(),
     };
 
     // MARK: Questions
 
-    public PhonePrompt Ask(string kind, string question, string? detail, string yes, string? no, TimeSpan? timeout, string defaultAnswer) {
+    /// <param name="answerable">False while the phone's answers are off on this PC: the wait and its time limit are the
+    /// same, but the question is not in <see cref="State"/>, so the app shows no button that would be refused.</param>
+    public PhonePrompt Ask(string kind, string question, string? detail, string yes, string? no, TimeSpan? timeout, string defaultAnswer, bool answerable = true) {
         var now = time.GetUtcNow();
         var prompt = new PhonePrompt {
             Id = Guid.NewGuid().ToString("N")[..12],
@@ -53,6 +57,9 @@ public sealed class PhoneControl {
             TimeoutAt = timeout is { } t && t > TimeSpan.Zero ? now + t : null,
             DefaultAnswer = defaultAnswer,
         };
+        if (!answerable) {
+            unanswerable[prompt.Id] = true;
+        }
         prompts[prompt.Id] = (prompt, new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously));
         Changed?.Invoke(this, EventArgs.Empty);
         return prompt;
@@ -79,6 +86,7 @@ public sealed class PhoneControl {
             return (await wait.ConfigureAwait(false), false);
         } finally {
             prompts.TryRemove(promptId, out _);
+            unanswerable.TryRemove(promptId, out _);
             Changed?.Invoke(this, EventArgs.Empty);
         }
     }

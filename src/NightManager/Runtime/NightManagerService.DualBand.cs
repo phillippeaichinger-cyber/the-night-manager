@@ -74,6 +74,7 @@ namespace NightManager.Plugin.Runtime {
                 var token = stop.Token;
                 var measuring = Task.Run(() => {
                     try {
+                        // Inside this measurement's own Task.Run: a pool thread waits, never NINA's UI thread.
                         targetSignal.Measuring?.Wait(token);
                     } catch (OperationCanceledException) {
                         throw;
@@ -101,6 +102,7 @@ namespace NightManager.Plugin.Runtime {
                 return null;
             }
             try {
+                // Bounded wait on a pool thread (the frame's own Task.Run from OnImageSaved), never NINA's UI thread.
                 if (inFlight.Measuring.Wait(DualBandWait)) {
                     if (inFlight.Measuring.Result is { } measured) {
                         return (measured, inFlight.Scale);

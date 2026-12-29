@@ -216,10 +216,34 @@ public sealed class FlightRecorder {
         Interlocked.Increment(ref changes);
     }
 
+    /// <summary>
+    /// Whether NINA's log lines are kept for a recording (the user's tick). Turning it off forgets the lines held, so
+    /// nothing of them reaches a recording made afterwards: not its log, and not its headline or causes.
+    /// </summary>
+    public bool KeepNinaLog {
+        get => keepNinaLog;
+        set {
+            lock (gate) {
+                if (keepNinaLog && !value) {
+                    log.Clear();
+                    Interlocked.Increment(ref changes);
+                }
+                keepNinaLog = value;
+            }
+        }
+    }
+    private bool keepNinaLog = true;
+
+    /// <summary>A checkpoint from an earlier run with the NINA log lines it held taken out (the tick is off now).</summary>
+    public static Recording WithoutNinaLog(Recording recording) => recording with { Log = [] };
+
     /// <summary>A NINA warning or error. The same line again within 10 minutes is folded into the earlier one.</summary>
     public void AddLog(RecorderLogLine line) {
         var msg = Clip(line.Msg)!;
         lock (gate) {
+            if (!keepNinaLog) {
+                return;
+            }
             for (var back = 0; back < 12; back++) {
                 if (!log.TryFromEnd(back, out var seen)) {
                     break;

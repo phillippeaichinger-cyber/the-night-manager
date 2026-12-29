@@ -243,12 +243,34 @@ namespace NightManager.Plugin.Runtime {
                 // ---- dome
                 case "dome.open":
                     return Job(action, "Opening the dome", async t => await dome.OpenShutter(t) ? "Dome open." : throw new InvalidOperationException("The dome didn't report that it opened."));
-                case "dome.close":
-                    // The safe way: never refused, never waits for a running job.
-                    Background("Closing the dome", () => dome.CloseShutter(CancellationToken.None));
+                case "dome.close": {
+                    // Refused unless the mount is connected and confirmed parked (the same rule as every other close).
+                    // When allowed it doesn't wait for a running job.
+                    var mount = telescope.GetInfo();
+                    RoofGuard.EnsureMayClose(RoofGuard.ConfirmedParked(mount?.Connected, mount?.AtPark));
+                    Background("Closing the dome", () => {
+                        // Read again as the job starts, immediately before NINA is asked.
+                        var now = telescope.GetInfo();
+                        RoofGuard.EnsureMayClose(RoofGuard.ConfirmedParked(now?.Connected, now?.AtPark));
+                        return dome.CloseShutter(CancellationToken.None);
+                    });
                     return "Closing the dome.";
-                case "dome.park":
-                    return Job(action, "Parking the dome", async t => await dome.Park(t) ? "Dome parked." : throw new InvalidOperationException("The dome didn't park."));
+                }
+                case "dome.park": {
+                    // Parking the dome closes the shutter on some drivers: the same rule as closing it.
+                    var mount = telescope.GetInfo();
+                    if (RoofGuard.DomeParkRefusal(RoofGuard.ConfirmedParked(mount?.Connected, mount?.AtPark)) is { } refusal) {
+                        throw new InvalidOperationException(refusal);
+                    }
+                    return Job(action, "Parking the dome", async t => {
+                        // The job may have waited its turn: read again immediately before NINA is asked.
+                        var now = telescope.GetInfo();
+                        if (RoofGuard.DomeParkRefusal(RoofGuard.ConfirmedParked(now?.Connected, now?.AtPark)) is { } late) {
+                            throw new InvalidOperationException(late);
+                        }
+                        return await dome.Park(t) ? "Dome parked." : throw new InvalidOperationException("The dome didn't park.");
+                    });
+                }
                 case "dome.follow": {
                     var on = EquipmentActions.Flag(command, "on") ?? throw new InvalidOperationException("On or off?");
                     return (on ? await dome.EnableFollowing(q) : await dome.DisableFollowing(q)) ? (on ? "Dome following the scope." : "Dome following off.") : throw new InvalidOperationException("The dome didn't change following.");
@@ -271,7 +293,7 @@ namespace NightManager.Plugin.Runtime {
 
                 // ---- the sequence
                 case "sequence.start":
-                    return StartSequenceFromPhone(EquipmentActions.Arg(command, "file"));
+                    return await StartSequenceFromPhoneAsync(EquipmentActions.Arg(command, "file"));
                 case "sequence.reset":
                     return ResetSequenceFromPhone();
                 case "sequence.skipTarget":
@@ -291,7 +313,7 @@ namespace NightManager.Plugin.Runtime {
 
         /// <summary>The device an action needs, when it isn't connected (stops and connecting are exempt).</summary>
         private string NotConnected(string action) {
-            if (action is null || action.EndsWith(".stop", StringComparison.Ordinal) || action is "connect" or "disconnect" or "job.stop" or "sequence.start" or "sequence.list" or "sequence.skipTarget" or "dome.close") return null;
+            if (action is null || action.EndsWith(".stop", StringComparison.Ordinal) || action is "connect" or "disconnect" or "job.stop" or "sequence.start" or "sequence.list" or "sequence.skipTarget") return null;
             var prefix = action.Split('.')[0];
             return prefix switch {
                 "camera" when camera.GetInfo()?.Connected != true => "camera",
@@ -350,7 +372,7 @@ namespace NightManager.Plugin.Runtime {
                         controlStepName = null;
                     }
                     lastControlAction = action;
-                    lastControlResult = result;
+                    lastControlResult = NightManager.Core.Privacy.PathScrubber.Scrub(result); // shown in the app from the snapshot: no folders or user name
                     lastControlFailed = failed;
                     lastControlAt = DateTimeOffset.UtcNow;
                 }
@@ -478,7 +500,7 @@ namespace NightManager.Plugin.Runtime {
                     reason = "stopped";
                 } catch (Exception ex) {
                     NinaLog.Instance.Warning($"[NightManager] {(connect ? "Connecting" : "Disconnecting")} {d.Id}: {ex.Message}");
-                    reason = string.IsNullOrWhiteSpace(ex.Message) ? "NINA refused" : ex.Message.Trim();
+                    reason = string.IsNullOrWhiteSpace(ex.Message) ? "NINA refused" : NightManager.Core.Privacy.PathScrubber.Scrub(ex.Message.Trim());
                 }
                 outcomes.Add(new DeviceOutcome { Device = d.Id, Name = name, Ok = reason is null, Reason = reason is null ? null : EventText.Clip(reason, 200) });
             }
@@ -608,8 +630,8 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>A fresh copy of one of NINA's instructions (Centre, Run Autofocus…), ready to run on its own.</summary>
-        private T Instruction<T>() where T : ISequenceItem =>
-            planLoader.Factory().GetItem<T>() ?? throw new InvalidOperationException($"NINA's {typeof(T).Name} instruction isn't available.");
+        private T Instruction<T>() where T : class, ISequenceItem =>
+            planLoader.NewItem<T>() ?? throw new InvalidOperationException(NightManager.Core.Sequencing.SequencerRoutes.FactoryNotYet);
 
         // MARK: Polar alignment
 
@@ -621,7 +643,7 @@ namespace NightManager.Plugin.Runtime {
             polarListener.Listen(messageBroker);
             SetPolar(_ => new PolarState { Running = true, At = DateTimeOffset.UtcNow, Progress = "Taking the first exposure" });
             try {
-                await item.Run(new Progress<ApplicationStatus>(s => SetPolar(p => p with { Progress = s.Status })), token);
+                await item.Run(new Progress<ApplicationStatus>(s => SetPolar(p => p with { Progress = NightManager.Core.Privacy.PathScrubber.Scrub(s.Status) })), token);
                 return "Polar alignment finished.";
             } finally {
                 SetPolar(p => p with { Running = false, Paused = false });

@@ -6,17 +6,17 @@ namespace NightManager.Plugin.Runtime {
     internal sealed class NinaLog : INmLog {
         public static readonly NinaLog Instance = new();
 
-        public void Debug(string message) => Logger.Debug("[NightManager] " + message);
+        public void Debug(string message) => Logger.Debug(LogText.ForNina(message));
 
-        public void Info(string message) => Logger.Info("[NightManager] " + message);
+        public void Info(string message) => Logger.Info(LogText.ForNina(message));
 
-        public void Warning(string message) => Logger.Warning("[NightManager] " + message);
+        public void Warning(string message) => Logger.Warning(LogText.ForNina(message));
 
         public void Error(string message, Exception exception = null) {
             if (exception is null) {
-                Logger.Error("[NightManager] " + message);
+                Logger.Error(LogText.ForNina(message));
             } else {
-                Logger.Error($"[NightManager] {message}: {exception}");
+                Logger.Error(LogText.ForNina($"{message}: {exception}"));
             }
         }
     }

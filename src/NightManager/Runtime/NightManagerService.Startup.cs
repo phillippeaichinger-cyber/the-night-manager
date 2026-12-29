@@ -126,19 +126,53 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
-        /// <summary>Scans this PC again and sends it to the backend (the app's choices).</summary>
+        /// <summary>
+        /// Scans this PC again and sends it to the backend (the app's choices). The names of its profiles and sequence
+        /// files go only while the Startup helper is switched on here; off, the server is told just that it is off
+        /// (<see cref="SequenceCodes.SwitchedOff"/>). Switching it on sends them at once (UpdateLauncher).
+        /// </summary>
         public async Task SendStartupInventoryAsync(CancellationToken token) {
             var inventory = ScanStartupInventory();
             if (CurrentCredential() is not { } key || transport is null) {
                 return;
             }
             try {
-                var result = await transport.PostJsonAsync("/v2/launcher/inventory", NmJson.Serialize(inventory), key, token).ConfigureAwait(false);
+                var result = await transport.PostJsonAsync("/v2/launcher/inventory", NmJson.Serialize(inventory.ForUpload()), key, token).ConfigureAwait(false);
                 if (!result.IsSuccess) {
                     NinaLog.Instance.Warning($"Startup: the PC's profiles weren't sent ({result.StatusCode}).");
+                    return;
+                }
+                // The saved plan is only read and saved again for a PC that uses the Startup helper.
+                if (inventory.LauncherEnabled) {
+                    await RecodeStartupPlanAsync(inventory, key, token).ConfigureAwait(false);
                 }
             } catch (Exception ex) when (ex is not OperationCanceledException) {
                 NinaLog.Instance.Warning($"Startup: the PC's profiles weren't sent: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// A plan saved before sequence files were sent as codes still names them by full path. Once, it is saved again
+        /// with the codes, so the full paths go from the server and the app finds its choice in the new list.
+        /// </summary>
+        private async Task RecodeStartupPlanAsync(StartupInventory inventory, NightManager.Core.Security.ApiCredential key, CancellationToken token) {
+            var done = Path.Combine(RootDirectory, "startup-plan-coded.txt");
+            if (File.Exists(done)) {
+                return;
+            }
+            var read = await transport.PostJsonAsync(LauncherRunner.PlanPath, NmJson.Serialize(new { dryRun = true, inventory = inventory.ForUpload() }), key, token).ConfigureAwait(false);
+            if (!read.IsSuccess || string.IsNullOrEmpty(read.Body) || NmJson.Deserialize<LauncherPlanResponse>(read.Body)?.Plan is not { } plan) {
+                return;
+            }
+            if (!plan.HasPaths()) {
+                // Nothing to change, now or later: from here on the app can only pick codes.
+                File.WriteAllText(done, DateTimeOffset.UtcNow.ToString("O"));
+                return;
+            }
+            var saved = await transport.PostJsonAsync("/v2/launcher/plan/save", NmJson.Serialize(plan.ForUpload(inventory.Sequences)), key, token).ConfigureAwait(false);
+            NinaLog.Instance.Info(saved.IsSuccess ? "Startup: the saved plan now names its sequences without their folders." : $"Startup: the saved plan still has full paths ({saved.StatusCode}).");
+            if (saved.IsSuccess) {
+                File.WriteAllText(done, DateTimeOffset.UtcNow.ToString("O"));
             }
         }
 
@@ -154,17 +188,18 @@ namespace NightManager.Plugin.Runtime {
         public async Task<StartupPlan> FetchStartupPlanAsync(CancellationToken token) {
             var key = CurrentCredential() ?? throw new InvalidOperationException("Pair this PC first.");
             var inventory = StartupInventory ?? ScanStartupInventory();
-            var result = await transport.PostJsonAsync(LauncherRunner.PlanPath, NmJson.Serialize(new { dryRun = true, inventory }), key, token).ConfigureAwait(false);
+            var result = await transport.PostJsonAsync(LauncherRunner.PlanPath, NmJson.Serialize(new { dryRun = true, inventory = inventory.ForUpload() }), key, token).ConfigureAwait(false);
             if (!result.IsSuccess || string.IsNullOrEmpty(result.Body)) {
                 throw new InvalidOperationException($"The startup plan couldn't be read ({result.StatusCode}).");
             }
-            return NmJson.Deserialize<LauncherPlanResponse>(result.Body)?.Plan ?? new StartupPlan();
+            // Codes become this PC's files again for the options page.
+            return (NmJson.Deserialize<LauncherPlanResponse>(result.Body)?.Plan ?? new StartupPlan()).ForThisPc(inventory.Sequences);
         }
 
         /// <summary>Saves the startup plan (the app sees it straight away).</summary>
         public async Task SaveStartupPlanAsync(StartupPlan plan, CancellationToken token) {
             var key = CurrentCredential() ?? throw new InvalidOperationException("Pair this PC first.");
-            var result = await transport.PostJsonAsync("/v2/launcher/plan/save", NmJson.Serialize(plan), key, token).ConfigureAwait(false);
+            var result = await transport.PostJsonAsync("/v2/launcher/plan/save", NmJson.Serialize(plan.ForUpload((StartupInventory ?? ScanStartupInventory()).Sequences)), key, token).ConfigureAwait(false);
             if (!result.IsSuccess) {
                 throw new InvalidOperationException($"The startup plan wasn't saved ({result.StatusCode}).");
             }

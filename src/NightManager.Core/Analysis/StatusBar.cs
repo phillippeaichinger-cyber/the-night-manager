@@ -141,7 +141,7 @@ public sealed partial class StatusBar {
                 return new NinaActivity {
                     State = ActivityStates.Waiting,
                     Headline = waiting,
-                    Detail = sequenceLine is null || IsPlainWait(sequenceLine.Text) ? null : sequenceLine.Text,
+                    Detail = sequenceLine is null || IsPlainWait(sequenceLine.Text) || string.Equals(sequenceLine.Text, waiting, StringComparison.OrdinalIgnoreCase) ? null : sequenceLine.Text,
                     Until = sequenceLine?.Until ?? sequence.WaitingUntil,
                     Progress = sequenceLine?.Progress,
                     Lines = shown,

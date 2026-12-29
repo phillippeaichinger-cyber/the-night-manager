@@ -182,6 +182,7 @@ sealed class RecordingExecutor : ICommandExecutor {
     public Task CloseDomeAsync(CancellationToken token) => Add("closeDome");
     public Task WarmCameraAsync(CancellationToken token) => Add("warm");
     public bool IsAvailable(string commandType) => true;
+    public bool MountConfirmedParked() => true;
     private Task Add(string name) {
         Calls.Add(name);
         return Task.CompletedTask;

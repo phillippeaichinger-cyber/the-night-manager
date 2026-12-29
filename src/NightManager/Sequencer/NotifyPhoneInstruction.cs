@@ -117,6 +117,7 @@ namespace NightManager.Plugin.Sequencer {
 
         public override void AfterParentChanged() {
             base.AfterParentChanged();
+            NightManager.Plugin.Runtime.SequencerAccess.NoteOwnItemParent(Parent);
             Validate();
         }
 

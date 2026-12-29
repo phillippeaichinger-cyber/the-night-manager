@@ -42,12 +42,16 @@ namespace NightManager.Plugin.Runtime {
 
         private readonly ISequenceMediator sequence;
         private readonly IProfileService profiles;
-        private ISequencerFactory factory;
+        private readonly SequencerAccess access;
 
-        public SequenceTreeService(ISequenceMediator sequence, IProfileService profiles) {
+        public SequenceTreeService(ISequenceMediator sequence, IProfileService profiles, SequencerAccess access) {
             this.sequence = sequence;
             this.profiles = profiles;
+            this.access = access;
         }
+
+        /// <summary>Whether the catalogue can be read now (NINA's factory is known once a sequence has run in this session).</summary>
+        public bool FactoryKnown => access.Factory is not null;
 
         // MARK: Catalog
 
@@ -250,7 +254,7 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>Builds and places a template; returns what happened, in words.</summary>
-        public string Apply(SeqTemplate template, string mode, bool start, bool startAllowed) {
+        public async Task<string> ApplyAsync(SeqTemplate template, string mode, bool start, bool startAllowed) {
             var catalog = BuildCatalog();
             var problems = template.Problems(catalog.Entities.Select(e => e.T).Concat(Structural).ToHashSet());
             if (problems.Count > 0) {
@@ -263,75 +267,82 @@ namespace NightManager.Plugin.Runtime {
                     : running ? "A sequence is already running." : "Only a loaded sequence can be started.");
             }
 
-            return OnUi(() => {
-                if (template.Kind == SeqTemplateKinds.Sequence) {
-                    var root = BuildRoot(template);
-                    switch (mode) {
-                        case TemplateModes.Load:
-                            if (running) {
-                                throw new InvalidOperationException("A sequence is running: stop it first, or save this as a sequence file instead.");
-                            }
-                            var backup = Backup();
+            // The sequencer is touched on NINA's UI thread in short steps; saving a file is awaited in between, off it.
+            if (template.Kind == SeqTemplateKinds.Sequence) {
+                var root = await OnUiAsync(() => BuildRoot(template)).ConfigureAwait(false);
+                switch (mode) {
+                    case TemplateModes.Load:
+                        if (running) {
+                            throw new InvalidOperationException("A sequence is running: stop it first, or save this as a sequence file instead.");
+                        }
+                        var backup = await BackupAsync().ConfigureAwait(false);
+                        await OnUiAsync(() => {
                             sequence.SetAdvancedSequence(root);
                             if (start) {
                                 _ = sequence.StartAdvancedSequence(true);
                             }
-                            return $"Loaded \"{template.Name}\" as the sequence. The previous one is saved as {Path.GetFileName(backup)}." + (start ? " Started." : "");
-                        default:
-                            var path = SaveFile(root, SequenceFolder(), template.Name, ".json");
-                            return $"Saved \"{template.Name}\" as a sequence file: {Path.GetFileName(path)} (File → Load in NINA's Advanced Sequencer).";
-                    }
+                            return 0;
+                        }).ConfigureAwait(false);
+                        return $"Loaded \"{template.Name}\" as the sequence. The previous one is saved as {Path.GetFileName(backup)}." + (start ? " Started." : "");
+                    default:
+                        var path = await SaveFileAsync(root, SequenceFolder(), template.Name, ".json").ConfigureAwait(false);
+                        return $"Saved \"{template.Name}\" as a sequence file: {Path.GetFileName(path)} (File → Load in NINA's Advanced Sequencer).";
                 }
+            }
 
-                var block = (ISequenceContainer)Create(template.Block);
-                block.Name = template.Name;
-                switch (mode) {
-                    case TemplateModes.Library when block is IDeepSkyObjectContainer:
-                        var target = SaveFile(block, profiles.ActiveProfile.SequenceSettings.SequencerTargetsFolder, template.Name, ".json");
-                        return $"Saved \"{template.Name}\" to NINA's Targets library ({Path.GetFileName(target)}).";
-                    case TemplateModes.Append:
+            var block = await OnUiAsync(() => {
+                var built = (ISequenceContainer)Create(template.Block);
+                built.Name = template.Name;
+                return built;
+            }).ConfigureAwait(false);
+            switch (mode) {
+                case TemplateModes.Library when block is IDeepSkyObjectContainer:
+                    var target = await SaveFileAsync(block, profiles.ActiveProfile.SequenceSettings.SequencerTargetsFolder, template.Name, ".json").ConfigureAwait(false);
+                    return $"Saved \"{template.Name}\" to NINA's Targets library ({Path.GetFileName(target)}).";
+                case TemplateModes.Append:
+                    await OnUiAsync(() => {
                         if (block is IDeepSkyObjectContainer dso) {
                             sequence.AddAdvancedTarget(dso);
                         } else {
                             var area = RootTargetArea();
                             area.Add(block);
                         }
-                        return $"Added \"{template.Name}\" at the end of the sequence's targets.";
-                    default:
-                        var file = SaveFile(block, profiles.ActiveProfile.SequenceSettings.SequencerTemplatesFolder, template.Name, ".template.json");
-                        return $"Saved \"{template.Name}\" to NINA's templates ({Path.GetFileName(file)}). It appears in the Advanced Sequencer's Templates list.";
-                }
-            });
+                        return 0;
+                    }).ConfigureAwait(false);
+                    return $"Added \"{template.Name}\" at the end of the sequence's targets.";
+                default:
+                    var file = await SaveFileAsync(block, profiles.ActiveProfile.SequenceSettings.SequencerTemplatesFolder, template.Name, ".template.json").ConfigureAwait(false);
+                    return $"Saved \"{template.Name}\" to NINA's templates ({Path.GetFileName(file)}). It appears in the Advanced Sequencer's Templates list.";
+            }
         }
 
         /// <summary>
         /// A saved sequence file from the phone's Start sequence: loaded into the Advanced Sequencer as NINA's File → Load
         /// would, the one it replaces kept as a backup, then started (validation skipped: no dialog may wait on the PC).
         /// </summary>
-        public string LoadFileAndStart(string path, string name) {
+        public async Task<string> LoadFileAndStartAsync(string path, string name) {
             if (sequence.IsAdvancedSequenceRunning()) {
                 throw new InvalidOperationException("A sequence is already running.");
             }
-            return OnUi(() => {
+            var text = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+            var root = await OnUiAsync(() => {
                 ISequenceContainer container;
                 try {
-                    container = new SequenceJsonConverter(Factory()).Deserialize(File.ReadAllText(path));
+                    container = new SequenceJsonConverter(Factory()).Deserialize(text);
                 } catch (Exception ex) {
                     throw new InvalidOperationException($"NINA couldn't read \"{name}\": {ex.Message}");
                 }
-                if (container is not ISequenceRootContainer root) {
-                    throw new InvalidOperationException($"\"{name}\" is a target or a template, not a whole sequence. Pick a sequence saved with File → Save in the Advanced Sequencer.");
-                }
-                string backup = null;
-                try {
-                    backup = Backup();
-                } catch (Exception ex) {
-                    NinaLog.Instance.Debug($"No backup of the loaded sequence: {ex.Message}");
-                }
+                return container as ISequenceRootContainer
+                    ?? throw new InvalidOperationException($"\"{name}\" is a target or a template, not a whole sequence. Pick a sequence saved with File → Save in the Advanced Sequencer.");
+            }).ConfigureAwait(false);
+            // No backup on disk, no replace: the loaded sequence is left as it is and the phone is told why.
+            var backup = await BackupAsync().ConfigureAwait(false);
+            await OnUiAsync(() => {
                 sequence.SetAdvancedSequence(root);
                 _ = sequence.StartAdvancedSequence(true);
-                return $"Loaded \"{name}\" and started it." + (backup is null ? "" : $" The sequence it replaced is saved as {Path.GetFileName(backup)}.");
-            });
+                return 0;
+            }).ConfigureAwait(false);
+            return $"Loaded \"{name}\" and started it. The sequence it replaced is saved as {Path.GetFileName(backup)}.";
         }
 
         private ISequenceRootContainer BuildRoot(SeqTemplate template) {
@@ -373,24 +384,38 @@ namespace NightManager.Plugin.Runtime {
             return new SeqTemplate { Name = name, Kind = SeqTemplateKinds.Block, Block = Export(container) };
         });
 
-        /// <summary>A NINA object as a node: its type, the settings that differ from the type's defaults, its contents.</summary>
-        private SeqNode Export(ISequenceEntity entity) {
-            var f = Factory();
-            var prototype = f.Container.Cast<ISequenceEntity>().Concat(f.Items).Concat(f.Triggers).Concat(f.Conditions)
-                .FirstOrDefault(p => p.GetType() == entity.GetType());
+        /// <summary>
+        /// A NINA object as a node: its type, its settings, its contents. Reading needs only the object itself (its
+        /// public members), so the loaded sequence can be read as soon as its root is reachable. NINA's factory is used
+        /// when it is known, only to leave out the settings that still have the type's default; before a sequence has
+        /// run in this session it is not known, and every setting is given.
+        /// </summary>
+        private SeqNode Export(ISequenceEntity entity) => Export(entity, Prototypes());
+
+        /// <summary>NINA's own example of each type (for its default settings), or none while the factory is not known.</summary>
+        private IReadOnlyList<ISequenceEntity> Prototypes() {
+            try {
+                return access.Factory is { } f ? f.Container.Cast<ISequenceEntity>().Concat(f.Items).Concat(f.Triggers).Concat(f.Conditions).Where(p => p is not null).ToList() : [];
+            } catch (Exception) {
+                return [];
+            }
+        }
+
+        private SeqNode Export(ISequenceEntity entity, IReadOnlyList<ISequenceEntity> prototypes) {
+            var prototype = prototypes.FirstOrDefault(p => p.GetType() == entity.GetType());
             var props = new Dictionary<string, JsonElement>();
             foreach (var p in Editable(entity.GetType())) {
                 var value = Read(p, entity);
                 var standard = prototype is null ? null : Read(p, prototype);
-                if (value is { } v && (standard is null || v.GetRawText() != standard.Value.GetRawText())) {
+                if (value is { } v && NightManager.Core.Sequencing.SequencerRoutes.KeepSetting(v.GetRawText(), standard?.GetRawText())) {
                     props[p.Name] = v;
                 }
             }
             List<SeqNode> items = null, conditions = null, triggers = null;
             if (entity is ISequenceContainer container) {
-                items = container.GetItemsSnapshot().Select(i => Export(i)).ToList();
-                conditions = container is IConditionable c ? c.GetConditionsSnapshot().Select(x => Export(x)).ToList() : null;
-                triggers = container is ITriggerable t ? t.GetTriggersSnapshot().Select(x => Export(x)).ToList() : null;
+                items = container.GetItemsSnapshot().Select(i => Export(i, prototypes)).ToList();
+                conditions = container is IConditionable c ? c.GetConditionsSnapshot().Select(x => Export(x, prototypes)).ToList() : null;
+                triggers = container is ITriggerable t ? t.GetTriggersSnapshot().Select(x => Export(x, prototypes)).ToList() : null;
             }
             return new SeqNode {
                 T = entity.GetType().FullName,
@@ -417,32 +442,38 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>Saves without overwriting anything: a clash gets " (from phone 2)".</summary>
-        private string SaveFile(ISequenceContainer container, string folder, string name, string extension) {
+        private async Task<string> SaveFileAsync(ISequenceContainer container, string folder, string name, string extension) {
             Directory.CreateDirectory(folder);
             var safe = string.Concat(name.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
             var path = Path.Combine(folder, safe + extension);
             for (var i = 2; File.Exists(path); i++) {
                 path = Path.Combine(folder, $"{safe} (from phone{(i > 2 ? $" {i - 1}" : "")}){extension}");
             }
-            Save(container, path);
+            await SaveAsync(container, path).ConfigureAwait(false);
             return path;
         }
 
-        /// <summary>
-        /// NINA's save finishes back on its UI thread, and most callers are on that thread: waiting there freezes NINA
-        /// for good, so the save runs on a pool thread and the wait is bounded.
-        /// </summary>
-        private void Save(ISequenceContainer container, string path) {
-            if (!Task.Run(() => sequence.SaveContainer(container, path, CancellationToken.None)).Wait(TimeSpan.FromSeconds(30))) {
+        /// <summary>Work on NINA's UI thread, awaited: the caller's thread is never held and NINA's is only used for the work itself.</summary>
+        private static Task<T> OnUiAsync<T>(Func<T> work) {
+            var dispatcher = Application.Current?.Dispatcher;
+            return dispatcher is null ? Task.FromResult(work()) : dispatcher.InvokeAsync(work).Task;
+        }
+
+        /// <summary>NINA's own save, awaited off the UI thread, for at most 30 seconds.</summary>
+        private async Task SaveAsync(ISequenceContainer container, string path) {
+            try {
+                await Task.Run(() => sequence.SaveContainer(container, path, CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            } catch (TimeoutException) {
                 throw new TimeoutException($"NINA didn't finish saving {Path.GetFileName(path)}.");
             }
         }
 
-        private string Backup() {
+        private async Task<string> BackupAsync() {
             var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "N.I.N.A", "NightManager backups");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, $"Before phone sequence {DateTime.Now:yyyy-MM-dd HH-mm-ss}.json");
-            Save(LoadedRoot(), path);
+            await SaveAsync(await OnUiAsync(LoadedRoot).ConfigureAwait(false), path).ConfigureAwait(false);
+            NightManager.Core.Sequencing.SequencerRoutes.EnsureBackedUp(path);
             return path;
         }
 
@@ -521,40 +552,17 @@ namespace NightManager.Plugin.Runtime {
                 return settings;
         }
 
-        /// <summary>The Advanced Sequencer's root; throws until NINA's sequencer is open.</summary>
-        public ISequenceRootContainer LoadedRoot() {
-            var first = sequence.GetAllTargetsInAdvancedSequence()?.FirstOrDefault(t => t?.Parent is not null);
-            if (first is not null) {
-                return ItemUtility.GetRootContainer(first.Parent);
-            }
-            var nav = Field(sequence, "sequenceNavigation");
-            var vm = nav?.GetType().GetProperty("Sequence2VM")?.GetValue(nav);
-            var sequencer = vm?.GetType().GetProperty("Sequencer")?.GetValue(vm);
-            return sequencer?.GetType().GetProperty("MainContainer")?.GetValue(sequencer) as ISequenceRootContainer
-                ?? throw new InvalidOperationException("NINA's Advanced Sequencer isn't open yet.");
-        }
+        /// <summary>
+        /// The Advanced Sequencer's root, through public routes only (<see cref="SequencerAccess"/>); throws with the
+        /// plain answer for the phone when no route has it yet.
+        /// </summary>
+        public ISequenceRootContainer LoadedRoot() => access.RequireRoot();
 
         private ISequenceContainer RootTargetArea() =>
             LoadedRoot().GetItemsSnapshot().OfType<TargetAreaContainer>().FirstOrDefault()
             ?? throw new InvalidOperationException("The sequence has no target area.");
 
-        private ISequencerFactory Factory() {
-            if (factory is not null) {
-                return factory;
-            }
-            factory = Field(Field(sequence, "sequenceNavigation"), "factory") as ISequencerFactory
-                ?? throw new InvalidOperationException("Sequencer templates need an update of The Night Manager for this NINA version (sequencer factory not found).");
-            return factory;
-        }
-
-        private static object Field(object owner, string name) {
-            for (var type = owner?.GetType(); type is not null; type = type.BaseType) {
-                if (type.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance) is { } field) {
-                    return field.GetValue(owner);
-                }
-            }
-            return null;
-        }
+        private ISequencerFactory Factory() => access.RequireFactory();
 
         private static string Trim(string text, int max) => string.IsNullOrWhiteSpace(text) ? null : text.Length <= max ? text : text[..(max - 1)] + "…";
 

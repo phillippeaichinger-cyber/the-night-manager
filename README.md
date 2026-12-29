@@ -42,10 +42,14 @@ Full guide: [ninanightagent.com/install](https://www.ninanightagent.com/install)
 | Dual-band grading | Colour cameras with a dual-band filter (NBZ, L-eXtreme, ALP-T, Duo, ...): each sub graded per channel, Hα and [O III], against tonight's subs of the same channel. |
 | Night Watch | Clouds, focus drift, dew risk, guiding trouble, cooling lost and stalled sequences: one alert per problem, and one when it's resolved. |
 | Readiness | Before dark: drive space, the sequence (no flip, no autofocus trigger, no dithering, no safe end?), and Target Scheduler. |
-| Cull list | At the end of the night, a CSV of grades and a list of rejects next to your images. Nothing is ever deleted or moved. |
+| Cull list | At the end of the night, a CSV of grades and a list of rejects next to your images. Nothing is ever deleted, and nothing is moved unless you tick *Move rejected subs* (below). |
 | Sequence instructions | Ten instructions: *Notify my phone*, *Ask my phone*, *Wait for go from phone*, *Wake me up*, *Send latest image*, *Note to timeline*, *Start Lock Screen tracking*, *Pause point*, *Night ending*, *Send night report*. Three triggers: *Failures to my phone*, *Progress to my phone*, *Pause from my phone*. One loop condition: *Loop until finished from phone*. (Category "The Night Manager".) |
-| Remote actions | Allowed from the start: abort the sequence, and pause and resume, which act only at the plugin's own *Pause point* or *Pause from my phone* trigger in your sequence. Off until you tick them in the plugin's options: stop guiding, park, close the dome or roof, warm the camera, safe shutdown, hands-on equipment control, moving the mount and dome, starting a sequence, restarting NINA and moving rejected subs. These are confirmed with a slide on the phone, except the small hands-on controls (for example a focuser nudge, a filter change, a test shot, stopping something), which act on a tap once you have ticked hands-on control. Plans built in the app can be sent to NINA from the start: saved to the library, added to the end of the sequence, put straight after the target that is running, or, when no sequence is running, loaded in place of its targets with a backup; untick "Allow plans from the app" to stop that. Every one has its own switch in the options, except pause and resume. Each action runs once, expires after 5 minutes if the PC hasn't picked it up, and its result is reported back to the phone. |
-| Home Wi-Fi link | With the phone on the same home network, live data and full-size previews come straight from the PC (HTTPS, pinned certificate, signed requests, never over a VPN). Can be switched off. |
+| Remote actions | All off on a new install; ticked in the plugin's options, per NINA profile, shown again when you pair: abort the sequence; pause, resume, finish the night and answers to the sequence's phone instructions (one tick; pause acts only at the plugin's own *Pause point* or *Pause from my phone* trigger); plans from the app (a second tick lets a plan start the sequence); stop guiding; park; close the dome or roof; warm the camera; safe shutdown; hands-on equipment control; moving the mount and dome (one tick: unpark, slew, centre, home, tracking, opening the dome, polar alignment, and starting, resetting or skipping a target in the loaded sequence); moving rejected subs. NINA carries each out the normal way. Confirmed with a slide in the app, except the small hands-on controls (a focuser nudge, a filter change, a test shot, stopping something), which act on a tap. Installs from before 2.5.6 keep the choices they had and see a notice, in NINA and at the top of the options page, until that page has been opened. The plugin's phone-dependent sequence items show a warning in NINA while their tick is off. |
+| Without a tick | Things that change nothing outside the plugin: refresh the status, run the readiness check, work out exposure or focus advice, send again past imaging history, the night's best sub or zoomed parts of a sub this PC holds, and the plugin's own settings set in the app (filter bandwidths, preferred readout modes, your grading limits, "my optics changed"). Restarting NINA is done by the Startup helper and has its own tick there. Pausing uploads needs Syncthing's own *Allow control from the app* tick, off by default. |
+| Roof and dome | Never closed, and the dome never parked, from the phone unless the mount is connected and reports parked. If the park fails, safe shutdown leaves the roof alone, says so, and still warms the camera. |
+| Move rejected subs | Only if ticked, and only when you press it in the app for a finished night: that night's rejects are renamed into a *rejected* folder beside them on the same drive, with Undo. Never deleted, copied or overwritten. |
+| Home Wi-Fi link | Off until you tick *Let phones on this network connect to this PC* and the PC is paired. Then a phone on the same home network gets live data and full-size previews straight from the PC (HTTPS, pinned certificate, signed requests, never over a VPN). At most 16 connections (4 per address), a request's headers must arrive within 5 seconds, and an address is blocked for 5 minutes after 5 failed sign-ins in a minute. The link's key and the PC's addresses reach your observatory members' phones through the service, only while the link is on. |
+| Sequencer | Public parts of NINA only, no private members. Some public ones are read by name: the public properties of sequence instructions, triggers and conditions (read for the app's sequence editor, readiness check and progress; set when you edit a sequence in the app or reset its progress), the image-prepared event and another plugin's polar alignment messages. Two kinds of item are recognised by their type name (date-time providers and the polar alignment instruction). NINA gives a plugin its list of instructions only once a sequence has started or finished since NINA opened, so until then building templates and sequences on the phone, starting a saved sequence file and starting polar alignment wait, and the instruction catalogue is the one saved last session. NINA's status-bar wording is not copied; the app shows the running instruction. |
 | Startup helper | Optional, off until you turn it on: reopens NINA after a power cut or restart with the plan chosen in the app (`Launcher/NightManager.Launcher.exe`, registered at Windows logon; turning it off removes that). |
 | Pier camera helper | Only for a ZWO camera plugged into the PC and chosen as a pier camera: a separate program (`PierCam/NightManager.PierCam.exe`) takes its pictures, so NINA's own ZWO camera never shares the driver with it. The plugin starts it the first time such a camera is used and it stops when NINA closes. It never runs otherwise. |
 | Offline | Everything is queued on disk and sent when the internet returns. |
@@ -90,9 +94,25 @@ plugins' data (Target Scheduler, for example) are never behind the paywall.
 
 ## Privacy
 
-- **Sent:** equipment state, events, frame numbers, small stretched JPEG previews of light frames (optional), file
-  names (optional).
-- **Never sent:** FITS or XISF files, or full paths.
+- **Sent:** equipment state, events, frame numbers, small stretched JPEG previews of light frames (optional), each
+  sub's file name (optional, never its folder), the PC's name, and the site's position to two decimals of a degree
+  (about 1 km) with its elevation.
+- **Each with its own switch:** pictures from pier cameras you add in the options (none unless you add one); Target
+  Scheduler's projects, plan and history (the *Target Scheduler* tick); the loaded sequence and NINA's list of
+  instructions (only with *Plans from the app* ticked).
+- **Only with the Startup helper on:** the names of this PC's NINA profiles and saved sequence files, so the app can
+  offer its choices. Off: the service is told only that it is off, which also replaces what an earlier version sent.
+- **Only with a tick:** the PC's network card address (MAC) and local addresses, with *Let an Observatory Guard wake
+  this PC* or the home Wi-Fi link.
+- **Around a failure:** NINA's warning and error log lines of those minutes, with folder paths cut to the file name
+  (the Windows user name in a path goes with it; an account written as `PC\user` or `user@PC` becomes placeholders).
+  Untick *Options → The Night Manager → Data and privacy → Send NINA's log lines with failure reports* and no log line is
+  kept or sent; the rest of the failure report (figures, events, devices) still goes. Folder paths are removed in the same way from events, command
+  results and status texts.
+- **Saved sequence files** are listed as a short code and the file name, never the full path; the plugin looks the
+  code up in its own list to open one.
+- **Syncthing:** the API key is read from Syncthing's own file only when you press the button for it.
+- **Never sent:** FITS or XISF files.
 - **Beta research data:** during the beta, focus runs, star measurements, temperatures and equipment
   specifications, and the site's latitude rounded to the nearest degree, are copied into our research data, filed
   under a random code and not under your account, to help build the focus and optics features (testers agree to this
@@ -101,7 +121,11 @@ plugins' data (Target Scheduler, for example) are never behind the paywall.
   for that rig is deleted. One exception: if the observatory's owner has switched on *Help improve SNR forecasts* in
   the app, the rig's SNR records stay until that is switched off. It is a switch per rig (per NINA profile).
 - The pairing credential is stored encrypted with Windows DPAPI for your Windows user.
-- Data folder: `%LOCALAPPDATA%\NINA\NightManager` (settings, the outbox queue, session state).
+- Data folder: `%LOCALAPPDATA%\NINA\NightManager` (settings, the outbox queue, session state, the night's best sub,
+  the saved instruction catalogue). Backups made before a plan or sequence from the app replaces the loaded one go
+  to `Documents\N.I.N.A\NightManager backups`.
+- A horizon you draw in the app is saved in `Documents\N.I.N.A\Horizons` and chosen in the NINA profile's horizon
+  setting (needs the hands-on equipment tick).
 - Privacy policy: [ninanightagent.com/privacy](https://www.ninanightagent.com/privacy).
 
 ## Building
@@ -113,6 +137,28 @@ dotnet test                                   # Core tests run on any OS; plugin
 Copy-Item local.props.example local.props     # set NinaExecutable
 dotnet build ./src/NightManager/NightManager.csproj -t:DeployPlugin
 ```
+
+The tests include source guards (`tests/NightManager.Core.Tests/NinaRulesGuardTests.cs`): they fail on reflection
+into non-public members, on a new blocking wait in the code that runs inside NINA, and if the description loses its
+required lines or grows past NINA's length limit.
+
+### Release archives
+
+`build/package.sh` builds both NINA versions, runs the tests and writes the release archives with their checksums
+(`artifacts/release`). It is plain bash (Git Bash on Windows, or Linux) and needs the .NET SDK named in `global.json`
+and Python 3. The GitHub workflows run the same script: `.github/workflows/ci.yml` on every push, and
+`.github/workflows/release.yml` on a version tag, which builds the archives from the tagged commit and creates the
+release.
+
+How a release is made: the source is pushed to `main`; once `ci.yml` is green on that commit, the commit is tagged
+`va.b.c`; `release.yml` checks the tag against `Plugin.props`, builds, tests and packs from the tag and publishes the
+archives with `SHA256SUMS.txt`. Nothing is built anywhere else and uploaded. Tags are never moved.
+
+Versions: `Plugin.props` holds the version of the NINA 3.2 build, always `a.b.c.0`. The NINA 3.3 build of the same
+source is `a.b.c.1`. The tag is `va.b.c`. Each assembly's informational version ends with the commit it was built from.
+
+The licence texts of the libraries shipped alongside (LibVLC, LibVLCSharp, the .NET libraries) are in `licenses/` and
+go into every archive; `THIRD-PARTY-NOTICES.txt` says which applies to what.
 
 - `src/NightManager.Core`: everything that doesn't need NINA (contracts, outbox, sync, grading, Night Watch,
   sessions, commands, pairing, the home link). `net8.0`, so it loads in both NINA versions.

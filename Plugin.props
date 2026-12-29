@@ -2,7 +2,13 @@
   <!-- This is the single editable source of plugin identity and manifest metadata. -->
   <PropertyGroup>
     <PluginId>565D34C2-73CD-436B-8735-E2E9F98E8AFC</PluginId>
-    <Version Condition="'$(Version)' == ''">2.5.5.0</Version>
+    <!--
+      One version line for both builds. Written here: the version of the NINA 3.2 build, always a.b.c.0.
+      The NINA 3.3 build of the same source is a.b.c.1 (NINA's plugin list needs a different version per build).
+      Archives and the release tag (v<a.b.c>) carry a.b.c. build/package.sh and release.yml rely on this.
+    -->
+    <Version Condition="'$(Version)' == ''">2.5.6.0</Version>
+    <Version Condition="'$(NinaTarget)' == '3.3' and $(Version.EndsWith('.0'))">$(Version.Substring(0, $(Version.LastIndexOf('.')))).1</Version>
     <AssemblyVersion>$(Version)</AssemblyVersion>
     <FileVersion>$(Version)</FileVersion>
     <Title Condition="'$(NmChannel)' != 'dev'">The Night Manager</Title>

@@ -79,17 +79,32 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
+        /// <summary>The mount is connected and says it is at park, as NINA reads it now.</summary>
+        public bool MountConfirmedParked() {
+            var info = telescope.GetInfo();
+            return RoofGuard.ConfirmedParked(info?.Connected, info?.AtPark);
+        }
+
         public async Task ParkMountAsync(CancellationToken token) {
-            if (telescope.GetInfo()?.AtPark == true) {
+            if (MountConfirmedParked()) {
                 return;
             }
 
             if (!await telescope.ParkTelescope(new Progress<ApplicationStatus>(), token)) {
                 throw new InvalidOperationException("The mount did not report that it parked.");
             }
+
+            // "Parked" is the mount saying so, not the park command answering: wait a little for it to show (NINA
+            // reads the mount on its own timer), without holding a thread.
+            if (!await RoofGuard.WaitForParkAsync(MountConfirmedParked, token)) {
+                throw new InvalidOperationException("The park command finished, but the mount doesn't show as parked.");
+            }
         }
 
         public async Task CloseDomeAsync(CancellationToken token) {
+            // Checked here whoever calls: the roof is never closed over a mount that isn't confirmed parked.
+            RoofGuard.EnsureMayClose(MountConfirmedParked());
+
             if (!await dome.CloseShutter(token)) {
                 throw new InvalidOperationException("The dome did not report that the shutter closed.");
             }

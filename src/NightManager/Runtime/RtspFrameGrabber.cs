@@ -86,6 +86,7 @@ namespace NightManager.Plugin.Runtime {
                 if (!player.Play()) {
                     return GrabResult.Fail("Couldn't start the stream");
                 }
+                // Grab only runs inside GrabAsync's Task.Run: a pool thread waits for the frame, never NINA's UI thread.
                 var index = WaitHandle.WaitAny([frame.Done, token.WaitHandle], Timeout);
                 if (index == WaitHandle.WaitTimeout) {
                     return GrabResult.Fail(frame.Frames > 0 ? "The stream was too slow to send a clean picture" : "No picture from the stream in time: check the address and login");

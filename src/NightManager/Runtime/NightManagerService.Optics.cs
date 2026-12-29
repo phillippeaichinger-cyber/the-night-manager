@@ -55,6 +55,7 @@ namespace NightManager.Plugin.Runtime {
                 return null;
             }
             try {
+                // Bounded wait on a pool thread (the frame's own Task.Run from OnImageSaved), never NINA's UI thread.
                 return task.Wait(TimeSpan.FromSeconds(10)) ? task.Result : null;
             } catch (Exception ex) {
                 NinaLog.Instance.Debug($"Optics analysis failed: {ex.InnerException?.Message ?? ex.Message}");

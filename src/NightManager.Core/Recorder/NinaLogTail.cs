@@ -59,7 +59,8 @@ public sealed class NinaLogParser {
 
     /// <summary>The line being read, finished as it stands.</summary>
     public RecorderLogLine? Flush() {
-        var done = pending;
+        // Folders, the Windows user name and the PC's name never leave in a log line (only the file name stays).
+        var done = pending is null ? null : pending with { Msg = Privacy.PathScrubber.Scrub(pending.Msg) ?? "" };
         pending = null;
         continued = 0;
         return done;

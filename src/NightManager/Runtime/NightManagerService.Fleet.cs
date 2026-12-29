@@ -41,7 +41,7 @@ namespace NightManager.Plugin.Runtime {
                 return "Done. Star sizes are compared with new nights from now on.";
             } catch (Exception ex) {
                 NinaLog.Instance.Warning($"Lasting reference not reset: {ex.Message}");
-                return "That didn't work: " + ex.Message;
+                return "That didn't work: " + NightManager.Core.Privacy.PathScrubber.Scrub(ex.Message);
             }
         }
 

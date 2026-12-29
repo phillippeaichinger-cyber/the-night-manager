@@ -17,6 +17,12 @@ public interface ICommandExecutor {
 
     /// <summary>Which primitives have the equipment to act on right now (e.g. no dome connected).</summary>
     bool IsAvailable(string commandType);
+
+    /// <summary>
+    /// True only when the mount is connected and reports that it is at park, read now. The roof is never closed
+    /// without it (<see cref="RoofGuard"/>); <see cref="CloseDomeAsync"/> must check it itself as well.
+    /// </summary>
+    bool MountConfirmedParked();
 }
 
 /// <summary>
@@ -75,11 +81,27 @@ public sealed class CommandProcessor {
     /// <summary>Mount and dome actions belong to the main rig of a setup; linked optical paths never perform them.</summary>
     public static readonly IReadOnlySet<string> MountLevel = new HashSet<string> { CommandTypes.ParkMount, CommandTypes.CloseDome };
 
-    /// <summary>Command types that are always permitted because they cannot affect the equipment.</summary>
-    /// <summary>Syncthing commands are checked by the Syncthing settings ("allow control from the app"), not this list.</summary>
-    public static readonly IReadOnlySet<string> AlwaysAllowed = new HashSet<string>(CommandTypes.PhoneControl.Concat(CommandTypes.Sync).Concat(CommandTypes.Plans)) { CommandTypes.Ping, CommandTypes.RestartNina, CommandTypes.ImportHistory, CommandTypes.CheckReadiness, CommandTypes.AdviseExposure, CommandTypes.SetFilterBandwidths, CommandTypes.SetReadoutModes, CommandTypes.AdviseFocus, CommandTypes.BestSubFull, CommandTypes.ZoomTiles, CommandTypes.OpticsChanged, CommandTypes.SetGradingLimits };
+    /// <summary>
+    /// Command types that need no tick, because none of them makes NINA or the equipment do anything:
+    /// <list type="bullet">
+    /// <item>reads: ping, the readiness check, sub-length and focus advice, the night's best sub, zoom tiles, sending
+    /// past imaging again (history import);</item>
+    /// <item>the plugin's own settings, chosen in the app and stored on this PC: filter bandwidths, preferred readout
+    /// modes, the user's grading limits, "my optics changed";</item>
+    /// <item>restart NINA: only passed on here; the Launcher acts on it only when its own tick is on;</item>
+    /// <item>Syncthing commands: checked by the Syncthing settings ("Allow control from the app"), not this list.</item>
+    /// </list>
+    /// Pause, resume, finish and answers (<see cref="CommandTypes.PhoneControl"/>) and the plan commands
+    /// (<see cref="CommandTypes.Plans"/>) are NOT here: each has a tick (Settings.RigSettings.EffectiveAllowedCommands).
+    /// </summary>
+    public static readonly IReadOnlySet<string> AlwaysAllowed = new HashSet<string>(CommandTypes.Sync) {
+        CommandTypes.Ping, CommandTypes.RestartNina, CommandTypes.ImportHistory, CommandTypes.CheckReadiness, CommandTypes.AdviseExposure,
+        CommandTypes.SetFilterBandwidths, CommandTypes.SetReadoutModes, CommandTypes.AdviseFocus, CommandTypes.BestSubFull, CommandTypes.ZoomTiles,
+        CommandTypes.OpticsChanged, CommandTypes.SetGradingLimits
+    };
 
-    public static IReadOnlySet<string> DefaultAllowed => new HashSet<string> { CommandTypes.Ping, CommandTypes.AbortSequence };
+    /// <summary>What a new rig allows: nothing that acts. Every remote action is off until its owner ticks it in NINA.</summary>
+    public static IReadOnlySet<string> DefaultAllowed => new HashSet<string> { CommandTypes.Ping };
 
     /// <summary>Handles answers, acknowledgements, pause/resume and finish (the phone side of the sequence's own instructions).</summary>
     public Func<RemoteCommand, CancellationToken, Task<string>>? PhoneControl { get; set; }
@@ -205,7 +227,11 @@ public sealed class CommandProcessor {
         } catch (OperationCanceledException) when (token.IsCancellationRequested) {
             throw;
         } catch (Exception ex) {
-            log.Error($"Night Manager remote command {command.Type} failed", ex);
+            if (Refusals.IsRefusal(ex)) {
+                log.Warning($"Night Manager remote command {command.Type} refused: {ex.Message}");
+            } else {
+                log.Error($"Night Manager remote command {command.Type} failed", ex);
+            }
             return Result(command, CommandOutcomes.Failed, ex.Message);
         }
     }
@@ -232,6 +258,8 @@ public sealed class CommandProcessor {
                 await executor.ParkMountAsync(token).ConfigureAwait(false);
                 return "Mount parked.";
             case CommandTypes.CloseDome:
+                // Asked here and again in the host's CloseDomeAsync, so no caller can skip it.
+                RoofGuard.EnsureMayClose(executor.MountConfirmedParked());
                 await executor.CloseDomeAsync(token).ConfigureAwait(false);
                 return "Dome closed.";
             case CommandTypes.WarmCamera:
@@ -243,9 +271,10 @@ public sealed class CommandProcessor {
     }
 
     /// <summary>
-    /// Every step is attempted even if an earlier one fails, because a half-finished shutdown
-    /// (e.g. mount parked but dome left open) is worse than a best effort. Steps without
-    /// equipment are skipped. Fails if any attempted step failed.
+    /// Every step is attempted even if an earlier one fails, with one exception: the roof. It is closed only when the
+    /// mount is connected and confirmed parked at that moment (<see cref="RoofGuard"/>), so a park that failed, was
+    /// skipped (no mount, or one that can't park) or was never confirmed leaves the roof alone, and that is reported
+    /// as a failure. The camera is still warmed. Steps without equipment are skipped. Fails if any step failed.
     /// </summary>
     private async Task<string> SafeShutdownAsync(CancellationToken token) {
         var steps = new (string Type, string Label, Func<CancellationToken, Task> Run)[] {
@@ -263,6 +292,13 @@ public sealed class CommandProcessor {
         foreach (var step in steps) {
             // Linked paths leave parking and the dome to the main rig of the setup.
             if (!executor.IsAvailable(step.Type) || (MountLevel.Contains(step.Type) && !ownsMount)) {
+                continue;
+            }
+
+            // Read now, after the park step: a roof is never moved over a mount that isn't confirmed parked.
+            if (step.Type == CommandTypes.CloseDome && !executor.MountConfirmedParked()) {
+                log.Warning("Night Manager safe shutdown: roof not closed, the mount isn't confirmed parked");
+                failed.Add(RoofGuard.ShutdownStepNotAttempted);
                 continue;
             }
 
@@ -292,7 +328,8 @@ public sealed class CommandProcessor {
         CommandId = command.Id,
         CommandType = command.Type,
         Outcome = outcome,
-        Message = message
+        // Often an exception's own words: no folders or user name in what is sent back.
+        Message = Privacy.PathScrubber.Scrub(message)
     };
 
     /// <summary>This command id was taken before (it ran, is running, or was refused): a second copy is never run.</summary>

@@ -4,8 +4,9 @@
       3.2 (default) = current stable NINA 3.2.x on .NET 8
       3.3           = NINA 3.3 nightlies on .NET 10 (adds 3.3-only features via the NINA33 symbol)
     Build both for release: dotnet build -p:NinaTarget=3.2 / -p:NinaTarget=3.3
-    NmChannel picks the server: live (default) = the public testers' server; dev = the developers' dev server
-    (-p:NmChannel=dev, or tools/build-plugin.sh dev). Each channel builds into its own folders.
+    NmChannel picks the server: live (default) = the public server; dev = the developers' own test server
+    (-p:NmChannel=dev, or build/package.sh dev). Each channel builds into its own folders.
+    build/package.sh builds, tests and packs both NINA versions; the GitHub workflows run the same script.
   -->
   <PropertyGroup>
     <NinaTarget Condition="'$(NinaTarget)' == ''">3.2</NinaTarget>

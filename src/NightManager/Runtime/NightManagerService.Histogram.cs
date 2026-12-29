@@ -43,6 +43,7 @@ namespace NightManager.Plugin.Runtime {
                 return null;
             }
             try {
+                // Bounded wait on a pool thread (the frame's own Task.Run from OnImageSaved), never NINA's UI thread.
                 return counting.Wait(TimeSpan.FromSeconds(2)) ? counting.Result : null;
             } catch (Exception ex) {
                 NinaLog.Instance.Debug($"Histogram failed: {ex.InnerException?.Message ?? ex.Message}");

@@ -82,10 +82,10 @@ namespace NightManager.Plugin.Runtime {
 
         // MARK: Failure hook
 
-        private void AttachFailureRoot(IEnumerable<ISequenceItem> runningItems) {
+        private void AttachFailureRoot(IEnumerable<ISequenceItem> items) {
             ISequenceRootContainer root = null;
             try {
-                root = runningItems?.Select(i => i?.Parent).Where(p => p is not null).Select(ItemUtility.GetRootContainer).FirstOrDefault(r => r is not null);
+                root = items?.Select(i => i?.Parent).Where(p => p is not null).Select(ItemUtility.GetRootContainer).FirstOrDefault(r => r is not null);
             } catch (Exception ex) {
                 NinaLog.Instance.Debug($"Sequence root unavailable: {ex.Message}");
             }

@@ -3,6 +3,12 @@ namespace NightManager.Plugin.Runtime {
     public interface INightManagerRuntime {
         bool IsPaired { get; }
 
+        /// <summary>
+        /// Null when "Pause and finish from the phone" is ticked for this profile; otherwise the issue the instructions
+        /// that wait for the phone show, so a sequence never waits for an answer that would be refused.
+        /// </summary>
+        string PhoneControlIssue { get; }
+
         void SendUserNotification(string title, string message, string severity);
 
         /// <summary>

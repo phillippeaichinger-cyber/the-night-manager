@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Builds, tests and packs The Night Manager for both NINA versions. This is the one packaging script: the GitHub
+# workflows (.github/workflows) and local builds run exactly this.
+#
+#   build/package.sh [live|dev] [output folder]
+#
+#   live (default)  the public plugin          dev  the developers' own test channel
+#   output folder   default: artifacts/release (next to this folder)
+#
+# Result, per NINA version (3.2 and 3.3):
+#   NightManager-<version>-NINA<3.x>.zip           a folder "The Night Manager" to copy into NINA's Plugins folder
+#   NightManager-<version>-NINA<3.x>-manager.zip   the same files without the folder, for NINA's plugin manager
+#   SHA256SUMS.txt                                 checksums of the four archives
+#
+# Versions: Plugin.props holds the version of the NINA 3.2 build (a.b.c.0); the NINA 3.3 build of the same source
+# is a.b.c.1. The archives and the release tag (v<a.b.c>) carry a.b.c.
+#
+# The build is a release build (ContinuousIntegrationBuild): no folder of the building machine ends up in the
+# files, and the source commit is stamped into each assembly's informational version.
+# Needs: bash, the .NET SDK named in global.json, python 3 (for the archives), sha256sum.
+set -euo pipefail
+CHANNEL="${1:-live}"
+[[ "$CHANNEL" == live || "$CHANNEL" == dev ]] || { echo "usage: build/package.sh [live|dev] [output folder]" >&2; exit 2; }
+PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUTDIR="${2:-$PLUGIN/artifacts/release}"
+mkdir -p "$OUTDIR"
+OUTDIR="$(cd "$OUTDIR" && pwd)"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+
+PYTHON=""
+for candidate in python3 python; do
+    if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' 2>/dev/null; then PYTHON="$candidate"; break; fi
+done
+[[ -n "$PYTHON" ]] || { echo "python 3 is needed to write the archives." >&2; exit 1; }
+
+VERSION="$(sed -n 's:.*<Version Condition=[^>]*>\([0-9][0-9.]*\)</Version>.*:\1:p' "$PLUGIN/Plugin.props" | head -1)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.0$ ]] || { echo "Plugin.props: the version must be a.b.c.0 (found '$VERSION')." >&2; exit 1; }
+SHORT="${VERSION%.0}"
+SUFFIX=""; [[ "$CHANNEL" == dev ]] && SUFFIX="-dev"
+
+# The commit the files are built from, and its time for the archive entries (the same source gives the same dates).
+COMMIT="${NM_SOURCE_COMMIT:-$(git -C "$PLUGIN" rev-parse HEAD 2>/dev/null || true)}"
+EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$PLUGIN" log -1 --format=%ct 2>/dev/null || true)}"
+RELEASE=(-c Release -p:NmChannel="$CHANNEL" -p:ContinuousIntegrationBuild=true)
+[[ -n "$COMMIT" ]] && RELEASE+=(-p:SourceRevisionId="$COMMIT")
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+ZIPS=()
+for T in 3.2 3.3; do
+    echo "==> NINA $T, $CHANNEL channel, ${COMMIT:-no commit known}"
+    # Always compiled afresh from the sources checked out: nothing left in bin/ or obj/ by an earlier build is reused.
+    dotnet build "$PLUGIN/NightManager.slnx" "${RELEASE[@]}" -p:NinaTarget=$T --no-incremental -nologo -v quiet -clp:ErrorsOnly
+    dotnet test "$PLUGIN/tests/NightManager.Core.Tests" "${RELEASE[@]}" -p:NinaTarget=$T --no-build -nologo -v quiet
+    # The plugin's own tests need the Windows desktop runtime: they run where there is one (the Windows build machine).
+    if [[ "${OS:-}" == Windows_NT ]]; then
+        dotnet test "$PLUGIN/tests/NightManager.Tests" "${RELEASE[@]}" -p:NinaTarget=$T --no-build -nologo -v quiet
+    fi
+    case $T in 3.2) TFM=net8.0-windows ;; 3.3) TFM=net10.0-windows ;; esac
+    OUT="$PLUGIN/src/NightManager/bin/nina$T$SUFFIX/Release/$TFM"
+    D="$STAGE/nina$T/The Night Manager"
+    mkdir -p "$D"
+    cp "$OUT/NightManager.dll" "$OUT/NightManager.Core.dll" "$OUT/LibVLCSharp.dll" "$PLUGIN/LICENSE.txt" "$PLUGIN/THIRD-PARTY-NOTICES.txt" "$D/"
+    cp -r "$OUT/libvlc" "$D/"
+    # The licence texts of what is shipped alongside (LibVLC and its modules, LibVLCSharp, the .NET libraries).
+    mkdir -p "$D/licenses"
+    cp "$PLUGIN"/licenses/*.txt "$D/licenses/"
+    # The optional Startup helper.
+    LAUNCHER_OUT="$PLUGIN/src/NightManager.Launcher/bin/nina$T$SUFFIX/Release/net8.0-windows"
+    mkdir -p "$D/Launcher"
+    cp "$LAUNCHER_OUT"/*.exe "$LAUNCHER_OUT"/*.dll "$LAUNCHER_OUT"/*.json "$D/Launcher/"
+    # The pier camera helper: ZWO pier cameras run in their own process, never inside NINA.
+    PIERCAM_OUT="$PLUGIN/src/NightManager.PierCam/bin/nina$T$SUFFIX/Release/net8.0-windows"
+    mkdir -p "$D/PierCam"
+    cp "$PIERCAM_OUT"/*.exe "$PIERCAM_OUT"/*.dll "$PIERCAM_OUT"/*.json "$D/PierCam/"
+
+    ZIP="$OUTDIR/NightManager-$SHORT-NINA$T.zip"
+    MZIP="$OUTDIR/NightManager-$SHORT-NINA$T-manager.zip"
+    rm -f "$ZIP" "$MZIP"
+    # Entries in a fixed order with the commit's time. The first archive keeps the "The Night Manager" folder; the
+    # second has the same files with no top folder, as NINA's plugin manager unpacks into a folder of its own.
+    "$PYTHON" - "$STAGE/nina$T" "$ZIP" "$MZIP" "${EPOCH:-}" <<'PY'
+import os, sys, time, zipfile
+stage, with_folder, flat, epoch = sys.argv[1:5]
+stamp = time.gmtime(int(epoch))[:6] if epoch else None
+top = "The Night Manager"
+
+def add(archive, path, name):
+    if stamp is None:
+        archive.write(path, name)
+        return
+    if os.path.isdir(path):
+        info = zipfile.ZipInfo(name.rstrip("/") + "/", stamp)
+        info.external_attr = (0o40755 << 16) | 0x10
+        archive.writestr(info, b"")
+        return
+    info = zipfile.ZipInfo(name, stamp)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o100644 << 16
+    with open(path, "rb") as source:
+        archive.writestr(info, source.read())
+
+def pack(target, keep_folder):
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        base = os.path.join(stage, top)
+        for root, dirs, files in os.walk(base):
+            dirs.sort()
+            relative = os.path.relpath(root, base).replace(os.sep, "/")
+            inside = "" if relative == "." else relative + "/"
+            if keep_folder:
+                add(archive, root, top + "/" + inside.rstrip("/") if inside else top)
+            for name in sorted(files):
+                add(archive, os.path.join(root, name), (top + "/" if keep_folder else "") + inside + name)
+
+pack(with_folder, True)
+pack(flat, False)
+PY
+    ZIPS+=("$(basename "$ZIP")" "$(basename "$MZIP")")
+    echo "    $ZIP ($(du -h "$ZIP" | cut -f1))"
+    echo "    $MZIP (for NINA's plugin manager)"
+done
+(cd "$OUTDIR" && sha256sum "${ZIPS[@]}" > SHA256SUMS.txt)
+echo "    $OUTDIR/SHA256SUMS.txt"

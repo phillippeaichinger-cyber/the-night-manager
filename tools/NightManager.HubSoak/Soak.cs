@@ -339,6 +339,7 @@ public static class Soak {
         public Task CloseDomeAsync(CancellationToken token) => Task.CompletedTask;
         public Task WarmCameraAsync(CancellationToken token) => Task.CompletedTask;
         public bool IsAvailable(string commandType) => true;
+        public bool MountConfirmedParked() => true;
     }
 
     /// <summary>The link's log lines, as NINA's log would get them, in a file; warnings counted.</summary>

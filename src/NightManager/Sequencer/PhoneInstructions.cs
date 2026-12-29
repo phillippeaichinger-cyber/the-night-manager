@@ -1,6 +1,7 @@
 using Newtonsoft.Json;
 using NightManager.Core.Contracts;
 using NightManager.Core.Sequencing;
+using NightManager.Core.Settings;
 using NightManager.Plugin.Runtime;
 using NINA.Core.Model;
 using NINA.Sequencer.SequenceItem;
@@ -39,12 +40,22 @@ namespace NightManager.Plugin.Sequencer {
             var valid = ValidateFields(found);
             if (Runtime is not { IsPaired: true }) {
                 found.Add("The Night Manager is not paired with the app yet.");
+            } else if (NeedsPhoneControl && Runtime.PhoneControlIssue is { } off) {
+                // Like "not paired": said as an issue, never a reason for NINA to skip the instruction. A "Wait for
+                // go" that NINA skipped would let the sequence run on without the go; unticked, it waits instead.
+                found.Add(off);
             }
             Issues = found;
             return valid;
         }
 
         protected virtual bool ValidateFields(List<string> issues) => true;
+
+        /// <summary>
+        /// True for the instructions that wait for something the phone sends back (an answer, an acknowledgement,
+        /// Resume): they need "Pause and finish from the phone" ticked, and say so as an issue when it isn't.
+        /// </summary>
+        protected virtual bool NeedsPhoneControl => false;
 
         /// <summary>
         /// Sends a message for the phone and says in NINA what became of it: an error on this instruction when it can't
@@ -73,6 +84,7 @@ namespace NightManager.Plugin.Sequencer {
 
         public override void AfterParentChanged() {
             base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent); // how the plugin finds an idle sequence's root (public API)
             Validate();
         }
     }
@@ -86,6 +98,8 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "QuestionSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class AskPhoneInstruction : PhoneInstructionBase {
+        protected override bool NeedsPhoneControl => true;
+
         private string question = "Sky looks clear. Open the roof?";
         private string yesLabel = "Yes";
         private string noLabel = "No";
@@ -129,10 +143,17 @@ namespace NightManager.Plugin.Sequencer {
             if (runtime is not { IsPaired: true }) {
                 answer = OnTimeout;
             } else {
-                var prompt = runtime.Phone.Ask("ask", text, null, YesLabel, NoLabel, TimeoutMinutes > 0 ? TimeSpan.FromMinutes(TimeoutMinutes) : null, OnTimeout);
-                runtime.SendEvent(EventKinds.UserQuestion, Severity.Warning, text,
-                    TimeoutMinutes > 0 ? $"{YesLabel} or {NoLabel}? If there's no answer in {TimeoutMinutes} min: {(OnTimeout == "yes" ? YesLabel : NoLabel)}." : $"{YesLabel} or {NoLabel}? The sequence waits for your answer.",
-                    new Dictionary<string, object> { ["promptId"] = prompt.Id, ["kind"] = "ask", ["yes"] = YesLabel, ["no"] = NoLabel, ["timeoutAt"] = prompt.TimeoutAt });
+                // With the phone's answers off on this PC the question still waits, but the phone gets it as a plain
+                // message: a button there would only be refused.
+                var answerable = runtime.PhoneControlIssue is null;
+                var prompt = runtime.Phone.Ask("ask", text, null, YesLabel, NoLabel, TimeoutMinutes > 0 ? TimeSpan.FromMinutes(TimeoutMinutes) : null, OnTimeout, answerable);
+                var wait = TimeoutMinutes > 0 ? $"If there's no answer in {TimeoutMinutes} min: {(OnTimeout == "yes" ? YesLabel : NoLabel)}." : "The sequence waits for your answer.";
+                if (answerable) {
+                    runtime.SendEvent(EventKinds.UserQuestion, Severity.Warning, text, $"{YesLabel} or {NoLabel}? {wait}",
+                        new Dictionary<string, object> { ["promptId"] = prompt.Id, ["kind"] = "ask", ["yes"] = YesLabel, ["no"] = NoLabel, ["timeoutAt"] = prompt.TimeoutAt });
+                } else {
+                    runtime.SendEvent(EventKinds.UserNotification, Severity.Warning, text, $"{RemoteAccess.PhoneAnswersOffNote} {wait}");
+                }
                 progress?.Report(new ApplicationStatus { Status = $"Waiting for an answer on the phone: {text}" });
                 var (given, timedOut) = await runtime.Phone.WaitForAnswerAsync(prompt.Id, token);
                 answer = given;
@@ -158,6 +179,8 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "HourglassSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class WaitForGoInstruction : PhoneInstructionBase {
+        protected override bool NeedsPhoneControl => true;
+
         private string message = "Ready to start imaging {target}";
         private int timeoutMinutes = 0;
         private bool continueOnTimeout = true;
@@ -184,9 +207,15 @@ namespace NightManager.Plugin.Sequencer {
                 return;
             }
             var text = Resolve(Message);
-            var prompt = runtime.Phone.Ask("go", text, null, "Go", null, TimeoutMinutes > 0 ? TimeSpan.FromMinutes(TimeoutMinutes) : null, ContinueOnTimeout ? "go" : "no");
-            runtime.SendEvent(EventKinds.UserQuestion, Severity.Warning, "Waiting for your go", text,
-                new Dictionary<string, object> { ["promptId"] = prompt.Id, ["kind"] = "go", ["yes"] = "Go", ["timeoutAt"] = prompt.TimeoutAt });
+            // As for "Ask my phone": no Go button on the phone while its answers are off on this PC.
+            var answerable = runtime.PhoneControlIssue is null;
+            var prompt = runtime.Phone.Ask("go", text, null, "Go", null, TimeoutMinutes > 0 ? TimeSpan.FromMinutes(TimeoutMinutes) : null, ContinueOnTimeout ? "go" : "no", answerable);
+            if (answerable) {
+                runtime.SendEvent(EventKinds.UserQuestion, Severity.Warning, "Waiting for your go", text,
+                    new Dictionary<string, object> { ["promptId"] = prompt.Id, ["kind"] = "go", ["yes"] = "Go", ["timeoutAt"] = prompt.TimeoutAt });
+            } else {
+                runtime.SendEvent(EventKinds.UserNotification, Severity.Warning, "Waiting for a go", string.IsNullOrWhiteSpace(text) ? RemoteAccess.PhoneAnswersOffNote : $"{text} {RemoteAccess.PhoneAnswersOffNote}");
+            }
             progress?.Report(new ApplicationStatus { Status = "Waiting for Go from the phone" });
             var (answer, timedOut) = await runtime.Phone.WaitForAnswerAsync(prompt.Id, token);
             if (timedOut) {
@@ -210,6 +239,8 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "ExclamationCircledSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class WakeMeUpInstruction : PhoneInstructionBase {
+        protected override bool NeedsPhoneControl => true;
+
         private string title = "Observatory needs you";
         private string message = string.Empty;
         private int repeatMinutes = 2;
@@ -241,17 +272,20 @@ namespace NightManager.Plugin.Sequencer {
             }
             var title = Resolve(string.IsNullOrWhiteSpace(Title) ? "Observatory needs you" : Title);
             var body = Resolve(Message);
+            // With the phone's answers off on this PC "I'm up" would be refused, but it is still the full alarm (waking
+            // the owner matters more): its text says to deal with it at the PC.
+            var answerable = runtime.PhoneControlIssue is null;
             var alarm = runtime.Phone.RaiseAlarm(title, body);
-            var ring = Ring(runtime, alarm.Id, title, body, WaitForAcknowledgement ? token : CancellationToken.None);
+            var ring = Ring(runtime, alarm.Id, title, body, answerable, WaitForAcknowledgement ? token : CancellationToken.None);
             if (WaitForAcknowledgement) {
                 progress?.Report(new ApplicationStatus { Status = "Waiting for \"I'm up\" on the phone" });
                 await ring;
             }
         }
 
-        private async Task Ring(INightManagerRuntime runtime, string alarmId, string title, string body, CancellationToken token) {
+        private async Task Ring(INightManagerRuntime runtime, string alarmId, string title, string body, bool answerable, CancellationToken token) {
             for (var i = 0; i < MaxRepeats && runtime.Phone.IsActive(alarmId); i++) {
-                runtime.SendEvent(EventKinds.UserAlarm, Severity.Critical, title, string.IsNullOrWhiteSpace(body) ? "Tap \"I'm up\" to stop this alarm." : body,
+                runtime.SendEvent(EventKinds.UserAlarm, Severity.Critical, title, RemoteAccess.AlarmBody(body, answerable),
                     new Dictionary<string, object> { ["alarmId"] = alarmId, ["repeat"] = i + 1 });
                 await Task.WhenAny(runtime.Phone.Acknowledged(alarmId), Task.Delay(TimeSpan.FromMinutes(RepeatMinutes), token));
                 token.ThrowIfCancellationRequested();
@@ -371,6 +405,8 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "PauseSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class PausePointInstruction : PhoneInstructionBase {
+        protected override bool NeedsPhoneControl => true;
+
         private int maxWaitMinutes;
 
         [ImportingConstructor]

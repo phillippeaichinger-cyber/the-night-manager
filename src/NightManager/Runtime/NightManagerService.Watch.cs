@@ -170,7 +170,7 @@ namespace NightManager.Plugin.Runtime {
         private void WriteRestartResult(StartAfterRestore note, bool resumed, string message) {
             if (note?.RestartId is not { } id) return;
             try {
-                new RestartResult { RestartId = id, Resumed = resumed, Message = message, At = DateTimeOffset.UtcNow }.Save(dataDirectory);
+                new RestartResult { RestartId = id, Resumed = resumed, Message = NightManager.Core.Privacy.PathScrubber.Scrub(message), At = DateTimeOffset.UtcNow }.Save(dataDirectory);
             } catch (Exception ex) {
                 NinaLog.Instance.Warning($"Restart: the outcome couldn't be written for the Launcher: {ex.Message}");
             }

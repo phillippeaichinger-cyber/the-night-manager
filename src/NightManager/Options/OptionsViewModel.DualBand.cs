@@ -41,6 +41,10 @@ namespace NightManager.Plugin.Options {
 
         public bool HasProfileFilters => DualBandFilterRows.Count > 0;
 
+        /// <summary>The row lists one choice per filter of the NINA profile: with none, it says why there is nothing to choose.</summary>
+        public string NoProfileFiltersNote => HasProfileFilters ? string.Empty
+            : "This NINA profile has no filters in its filter wheel list (Options > Equipment > Filter wheel), so there is nothing to choose here. Add the filters there, or use the tick below for a filter fixed in front of the camera.";
+
         partial void OnFixedDualBandFilterChanged(bool value) => Apply(s => s with { FixedDualBandFilter = value });
 
         private void LoadDualBandSettings(RigSettings settings) {
@@ -58,6 +62,7 @@ namespace NightManager.Plugin.Options {
                 DualBandFilterRows.Add(new DualBandFilterRow(name, mode, OnDualBandFilterChanged));
             }
             OnPropertyChanged(nameof(HasProfileFilters));
+            OnPropertyChanged(nameof(NoProfileFiltersNote));
         }
 
         private void OnDualBandFilterChanged(DualBandFilterRow row) => Apply(s => {

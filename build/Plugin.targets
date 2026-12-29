@@ -35,7 +35,5 @@
   <Target Name="DeployPlugin" DependsOnTargets="StagePlugin">
     <Exec Command="pwsh -NoProfile -File &quot;$(MSBuildThisFileDirectory)Deploy-Plugin.ps1&quot; -Stage &quot;$(PluginStageDirectory)&quot; -AssemblyName &quot;$(TargetFileName)&quot; -Destination &quot;$(PluginDeployDirectory)&quot;" />
   </Target>
-  <Target Name="PackagePlugin" DependsOnTargets="StagePlugin">
-    <Exec Command="pwsh -NoProfile -File &quot;$(MSBuildThisFileDirectory)Package-Plugin.ps1&quot; -Stage &quot;$(PluginStageDirectory)&quot; -AssemblyName &quot;$(TargetFileName)&quot; -OutputDirectory &quot;$(PluginArtifactDirectory)/release/nina$(NinaTarget)&quot; -InstallerUrl &quot;$(PluginInstallerUrl)&quot; -Channel &quot;$(PluginChannel)&quot;" />
-  </Target>
+  <!-- Release archives are made by build/package.sh (the GitHub workflows run it too). -->
 </Project>

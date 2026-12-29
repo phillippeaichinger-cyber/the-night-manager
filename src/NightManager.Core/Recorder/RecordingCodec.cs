@@ -96,6 +96,8 @@ public sealed class RecorderCheckpointFile {
 /// <summary>Turns a recording into what the sync engine sends: the summary item and the gzip'd file beside it.</summary>
 public static class RecordingUpload {
     public static (Contracts.RecordingItem Item, byte[] Bytes) Build(Recording recording, int slot) {
+        // Everything textual in it, once more as it leaves (a checkpoint written by an older build is not clean yet).
+        recording = Privacy.PathScrubber.Clean(recording);
         var bytes = RecordingCodec.EncodeWithin(recording);
         var item = new Contracts.RecordingItem {
             Id = recording.Id,

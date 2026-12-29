@@ -405,8 +405,36 @@ namespace NightManager.Plugin.Options {
         }
 
         // Local Wi-Fi link (PC-wide)
+        /// <summary>The link's own tick: nothing listens on this PC until it is on (and the PC is paired).</summary>
+        [ObservableProperty]
+        private bool localLinkEnabled;
+
         [ObservableProperty]
         private bool remoteObservatory;
+
+        /// <summary>Sends this PC's network card addresses to the server so that a Guard can wake it.</summary>
+        [ObservableProperty]
+        private bool guardWakeEnabled;
+
+        /// <summary>What pressing "Read the key from Syncthing on this PC" did.</summary>
+        [ObservableProperty]
+        private string syncthingKeyMessage;
+
+        /// <summary>The only place Syncthing's own settings file is read: when this button is pressed.</summary>
+        [RelayCommand]
+        private void ReadSyncthingKey() {
+            try {
+                var key = NightManager.Core.Syncthing.SyncthingClient.ReadLocalApiKey();
+                if (string.IsNullOrWhiteSpace(key)) {
+                    SyncthingKeyMessage = "No key found: is Syncthing installed for this Windows user? You can paste the key instead (Syncthing → Actions → Settings → GUI → API Key).";
+                    return;
+                }
+                SyncthingApiKey = key;
+                SyncthingKeyMessage = "Key copied from Syncthing into the plugin's settings.";
+            } catch (Exception ex) {
+                SyncthingKeyMessage = "The key could not be read: " + ex.Message;
+            }
+        }
 
         [ObservableProperty]
         private string localLinkStatus;
@@ -423,6 +451,31 @@ namespace NightManager.Plugin.Options {
             } catch (Exception ex) {
                 NinaLog.Instance.Error("Could not save the slow internet setting", ex);
                 StatusDetail = "The slow internet setting could not be saved: " + ex.Message;
+            }
+        }
+
+        partial void OnLocalLinkEnabledChanged(bool value) {
+            if (suppressApply) {
+                return;
+            }
+            try {
+                service.SetLocalLinkEnabled(value);
+                LocalLinkStatus = service.LocalLinkStatus;
+            } catch (Exception ex) {
+                NinaLog.Instance.Error("Could not save the home Wi-Fi link setting", ex);
+                StatusDetail = "The home Wi-Fi link setting could not be saved: " + ex.Message;
+            }
+        }
+
+        partial void OnGuardWakeEnabledChanged(bool value) {
+            if (suppressApply) {
+                return;
+            }
+            try {
+                service.SetGuardWakeEnabled(value);
+            } catch (Exception ex) {
+                NinaLog.Instance.Error("Could not save the Guard wake setting", ex);
+                StatusDetail = "The Guard wake setting could not be saved: " + ex.Message;
             }
         }
 
@@ -477,6 +530,9 @@ namespace NightManager.Plugin.Options {
         private bool sendFileNames;
 
         [ObservableProperty]
+        private bool sendNinaLogLines = true;
+
+        [ObservableProperty]
         private bool writeCullList;
 
         [ObservableProperty]
@@ -484,6 +540,21 @@ namespace NightManager.Plugin.Options {
 
         [ObservableProperty]
         private double guidingAlertArcsec;
+
+        /// <summary>Pause, resume, finish night and the answers to the sequence's phone instructions: one tick.</summary>
+        [ObservableProperty]
+        private bool allowPhoneControl;
+
+        /// <summary>Right after pairing: the remote-action ticks are shown beside the Pair button, to be chosen here.</summary>
+        [ObservableProperty]
+        private bool showRemoteChoices;
+
+        /// <summary>The one-time notice for settings from before remote actions were opt-in (this NINA session only).</summary>
+        [ObservableProperty]
+        private string remoteUpgradeNotice;
+
+        [RelayCommand]
+        private void DoneRemoteChoices() => ShowRemoteChoices = false;
 
         [ObservableProperty]
         private bool allowAbortSequence;
@@ -658,13 +729,19 @@ namespace NightManager.Plugin.Options {
             }
         }
 
+        /// <summary>The options page came on screen (Resources.xaml.cs): the one-time notice on it has now been shown.</summary>
+        public void PageOpened() => service?.UpgradeNoticeSeen();
+
         partial void OnSendFileNamesChanged(bool value) => Apply(s => s with { SendFileNames = value });
+        partial void OnSendNinaLogLinesChanged(bool value) => Apply(s => s with { SendNinaLogLines = value });
 
         partial void OnWriteCullListChanged(bool value) => Apply(s => s with { WriteCullList = value });
 
         partial void OnGradingSensitivityChanged(GradingSensitivity value) => Apply(s => s with { GradingSensitivity = value });
 
         partial void OnGuidingAlertArcsecChanged(double value) => Apply(s => s with { GuidingAlertArcsec = value > 0 ? value : null });
+
+        partial void OnAllowPhoneControlChanged(bool value) => Apply(s => s with { AllowPhoneControl = value });
 
         partial void OnAllowAbortSequenceChanged(bool value) => SetAllowed(CommandTypes.AbortSequence, value);
 
@@ -766,9 +843,11 @@ namespace NightManager.Plugin.Options {
                 LoadSequenceProgressSettings(settings);
                 LoadDualBandSettings(settings);
                 SendFileNames = settings.SendFileNames;
+                SendNinaLogLines = settings.SendNinaLogLines;
                 WriteCullList = settings.WriteCullList;
                 GradingSensitivity = settings.GradingSensitivity;
                 GuidingAlertArcsec = settings.GuidingAlertArcsec ?? 0;
+                AllowPhoneControl = settings.AllowPhoneControl;
                 AllowAbortSequence = settings.AllowedCommands.Contains(CommandTypes.AbortSequence);
                 AllowStopGuiding = settings.AllowedCommands.Contains(CommandTypes.StopGuiding);
                 AllowParkMount = settings.AllowedCommands.Contains(CommandTypes.ParkMount);
@@ -781,6 +860,8 @@ namespace NightManager.Plugin.Options {
                 RejectedFolderPattern = settings.RejectedFolderPattern ?? string.Empty;
                 ServiceUrl = service.Installation.ServiceUrl;
                 RemoteObservatory = service.Installation.RemoteObservatory;
+                LocalLinkEnabled = service.Installation.LocalLinkEnabled == true;
+                GuardWakeEnabled = service.Installation.GuardWakeEnabled;
                 LowBandwidth = service.Installation.LowBandwidth;
                 var st = service.SyncthingSettings;
                 SyncthingEnabled = st.Enabled;
@@ -811,6 +892,7 @@ namespace NightManager.Plugin.Options {
                     : $"Linked optical path of setup “{setup.SetupName}”. Mount and dome actions are left to the main rig.";
             SetupProblem = setup?.Problem;
             IsPaired = service.IsPaired;
+            RemoteUpgradeNotice = service.RemoteUpgradeNotice;
             var hint = service.CredentialHint;
             if (hint != CredentialHint) {
                 CredentialHint = hint;
@@ -869,6 +951,8 @@ namespace NightManager.Plugin.Options {
                 : progress.Message;
 
             if (progress.State == PairingState.Approved) {
+                // Nothing remote is allowed until it is ticked on this PC: put the choice in front of the user now.
+                ShowRemoteChoices = true;
                 Refresh();
                 _ = LoadCollaboratorsAsync();
             }

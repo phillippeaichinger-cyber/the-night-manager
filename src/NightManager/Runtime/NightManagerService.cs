@@ -55,7 +55,6 @@ namespace NightManager.Plugin.Runtime {
         private readonly ISequenceMediator sequence;
         private readonly INighttimeCalculator nighttime;
         private readonly IMessageBroker messageBroker;
-        private readonly IApplicationStatusMediator applicationStatus;
         private readonly object analysisGate = new();
         private readonly object lifecycleGate = new();
         private readonly StateCollector collector = new();
@@ -117,7 +116,6 @@ namespace NightManager.Plugin.Runtime {
             ISequenceMediator sequence,
             INighttimeCalculator nighttime,
             IMessageBroker messageBroker,
-            IApplicationStatusMediator applicationStatus,
             IImagingMediator imaging,
             NINA.Image.Interfaces.IImageDataFactory imageDataFactory,
             ISwitchMediator switchHub) {
@@ -139,7 +137,6 @@ namespace NightManager.Plugin.Runtime {
             this.sequence = sequence;
             this.nighttime = nighttime;
             this.messageBroker = messageBroker;
-            this.applicationStatus = applicationStatus;
             Settings = new RigSettings();
             Installation = new InstallationSettings();
         }
@@ -164,6 +161,73 @@ namespace NightManager.Plugin.Runtime {
         public SyncStatus Status => sync?.Status ?? new SyncStatus(SyncState.NotPaired, null, null, 0, null);
 
         public bool IsPaired => CurrentCredential() is not null;
+
+        public string PhoneControlIssue => Settings is null ? null : RemoteAccess.PhoneControlIssue(Settings);
+
+        /// <summary>What the phone may do on this profile, in one line (options summary and the one-time notice).</summary>
+        public string RemoteSummary => Settings is null ? null : RemoteAccess.Summary(Settings, RemoteSyncthing(), RemoteRestartAllowed());
+
+        /// <summary>
+        /// The one-time notice for a profile whose settings come from before remote actions were opt-in, kept for this
+        /// NINA session so the options page can still show it after the pop-up has gone. Null otherwise.
+        /// </summary>
+        public string RemoteUpgradeNotice { get; private set; }
+
+        private SyncthingSettings RemoteSyncthing() {
+            try { return SyncthingSettings; } catch (Exception) { return null; }
+        }
+
+        private bool RemoteRestartAllowed() {
+            try { return LauncherSettings.AllowRestart; } catch (Exception) { return false; }
+        }
+
+        /// <summary>
+        /// Shows the notice (NINA's own notification, never a dialog) at start and after a profile change, a little
+        /// later so NINA's window is up. The notification can pass with nobody at the PC, so it does not settle the
+        /// matter: the notice stays at the top of the options page's Remote actions card, and is shown again at each
+        /// start, until that page has been opened on this profile (<see cref="UpgradeNoticeSeen"/>).
+        /// </summary>
+        private void ShowUpgradeNoticeIfOwed() {
+            RemoteUpgradeNotice = null;
+            if (Settings is not { UpgradeNoticeOwed: true }) {
+                return;
+            }
+            var rig = RigId;
+            var notice = RemoteAccess.UpgradeNotice(Settings, RemoteSyncthing(), RemoteRestartAllowed(), localLink: Installation is { LocalLinkEnabled: true, RemoteObservatory: false } && IsPaired,
+                guardWake: Installation is { GuardWakeEnabled: true });
+            RemoteUpgradeNotice = notice;
+            NinaLog.Instance.Info(notice);
+            _ = Task.Run(async () => {
+                try {
+                    await Task.Delay(TimeSpan.FromSeconds(15));
+                    if (rig != RigId || Settings is not { UpgradeNoticeOwed: true }) {
+                        return;
+                    }
+                    NINA.Core.Utility.Notification.Notification.ShowInformation(notice, TimeSpan.FromMinutes(2));
+                } catch (Exception ex) {
+                    NinaLog.Instance.Warning($"Could not show the remote actions notice: {ex.Message}");
+                }
+            });
+        }
+
+        /// <summary>
+        /// The options page has been opened on this profile: the notice has been in front of someone, so it is no
+        /// longer owed. It stays on the page until NINA closes or the profile changes.
+        /// </summary>
+        public void UpgradeNoticeSeen() {
+            try {
+                if (Settings is not { UpgradeNoticeOwed: true } || string.IsNullOrEmpty(SettingsPath)) {
+                    return;
+                }
+                var seen = Settings with { UpgradeNoticeOwed = false };
+                seen.Save(SettingsPath);
+                Settings = seen;
+                NinaLog.Instance.Info("The remote actions notice was shown on the options page; it is not owed any more.");
+            } catch (Exception ex) {
+                // Still owed: the page shows it again next time.
+                NinaLog.Instance.Warning($"Could not save that the remote actions notice was seen: {ex.Message}");
+            }
+        }
 
         public string CredentialHint => CurrentCredential()?.Redacted;
 
@@ -233,7 +297,7 @@ namespace NightManager.Plugin.Runtime {
 
                 commands = new CommandProcessor(
                     new NinaCommandExecutor(sequence, guider, telescope, dome, camera, ClassicRoot),
-                    () => Settings.AllowedCommands.ToHashSet(),
+                    () => Settings.EffectiveAllowedCommands(),
                     Path.Combine(dataDirectory, "processed-commands.txt"),
                     log: NinaLog.Instance,
                     controlsMount: () => Setup?.ControlsMount ?? true);
@@ -241,8 +305,9 @@ namespace NightManager.Plugin.Runtime {
                 // Commands that were running when NINA stopped last time: answered as interrupted, outcome unknown.
                 EnqueueAll(commands.TakeInterrupted());
                 StartPlanFeatures();
-                planLoader = new SequencePlanLoader(sequence, profiles);
-                trees = new SequenceTreeService(sequence, profiles);
+                sequencerAccess ??= new SequencerAccess(sequence);
+                planLoader = new SequencePlanLoader(sequence, profiles, sequencerAccess, BuildNinaItem);
+                trees = new SequenceTreeService(sequence, profiles, sequencerAccess);
                 StartSequenceProgress();
                 // Hands-on control (each command still needs its tick in the options).
                 commands.EquipmentControl = HandleEquipmentCommand;
@@ -255,14 +320,14 @@ namespace NightManager.Plugin.Runtime {
                     : command.Type == CommandTypes.CheckReadiness ? Task.FromResult(CheckReadinessNow())
                     : command.Type == CommandTypes.AdviseExposure ? Task.FromResult(SendExposureAdvice())
                     : command.Type == CommandTypes.AdviseFocus ? Task.FromResult(SendFocusAdvice())
-                    : command.Type == CommandTypes.SetFilterBandwidths ? Task.FromResult(SetFilterBandwidths(command))
-                    : command.Type == CommandTypes.SetGradingLimits ? Task.FromResult(SetGradingLimits(command))
-                    : command.Type == CommandTypes.SetReadoutModes ? Task.FromResult(SetReadoutModes(command))
+                    : command.Type == CommandTypes.SetFilterBandwidths ? SetFilterBandwidthsAsync(command)
+                    : command.Type == CommandTypes.SetGradingLimits ? SetGradingLimitsAsync(command)
+                    : command.Type == CommandTypes.SetReadoutModes ? SetReadoutModesAsync(command)
                     : command.Type == CommandTypes.BestSubFull ? Task.FromResult(SendBestSubFull(command))
                     : command.Type == CommandTypes.ZoomTiles ? SendZoomTiles(command)
                     : command.Type == CommandTypes.OpticsChanged ? Task.FromResult(OpticsChanged("app"))
                     : CommandTypes.Sync.Contains(command.Type) ? HandleSyncthingCommand(command, token)
-                    : CommandTypes.Plans.Contains(command.Type) ? Task.FromResult(HandlePlanCommand(command))
+                    : CommandTypes.Plans.Contains(command.Type) ? HandlePlanCommandAsync(command)
                     : Task.FromResult(Phone.Handle(command));
 
                 Subscribe();
@@ -290,6 +355,7 @@ namespace NightManager.Plugin.Runtime {
             Enqueue(Event(EventKinds.PluginStarted, Severity.Info, "Night Manager started", $"Plugin {PluginVersion} on NINA {CoreUtil.Version}, rig \"{RigName}\""));
             RefreshSequenceState();
             PushSnapshot();
+            ShowUpgradeNoticeIfOwed();
             NinaLog.Instance.Info($"Started for rig \"{RigName}\" ({RigId}), {Setup.Role.ToString().ToLowerInvariant()} rig of setup \"{Setup.SetupName}\". Paired: {IsPaired}. Service: {Installation.ServiceUrl}");
         }
 
@@ -308,6 +374,8 @@ namespace NightManager.Plugin.Runtime {
                 StopStatusBar();
                 StopCalibrationWatcher();
                 Unsubscribe();
+                // No reference to NINA's sequencer screen is kept once the plugin has stopped.
+                sequencerAccess?.Forget();
                 StopSyncthing();
                 StopHub();
                 StopLive();
@@ -580,6 +648,7 @@ namespace NightManager.Plugin.Runtime {
             ForgetSupportId();
             ForgetAlertReach();
             sync.CredentialsChanged();
+            ReconcileLocalLink();
             StatusChanged?.Invoke(this, EventArgs.Empty);
         }
 
@@ -593,6 +662,7 @@ namespace NightManager.Plugin.Runtime {
             }
 
             sync.CredentialsChanged();
+            ReconcileLocalLink();
             PushSnapshot();
             StatusChanged?.Invoke(this, EventArgs.Empty);
         }
@@ -961,7 +1031,11 @@ namespace NightManager.Plugin.Runtime {
             PushSnapshot();
         }
 
+        /// <summary>Root and factory of NINA's sequencer through public routes (fed by the two sequence events below).</summary>
+        private SequencerAccess sequencerAccess;
+
         private Task OnSequenceStarting(object sender, EventArgs e) {
+            sequencerAccess?.NoteEventSender(sender);
             if (sequenceState.Running) {
                 // Already detected by the periodic check (e.g. started before our hook attached).
                 return Task.CompletedTask;
@@ -984,6 +1058,7 @@ namespace NightManager.Plugin.Runtime {
         }
 
         private Task OnSequenceFinished(object sender, EventArgs e) {
+            sequencerAccess?.NoteEventSender(sender);
             classicStarted = false;
             if (!sequenceState.Running) {
                 return Task.CompletedTask;
@@ -1370,6 +1445,7 @@ namespace NightManager.Plugin.Runtime {
 
             try {
                 var now = DateTimeOffset.UtcNow;
+                ReconcileLocalLink(); // paired or unpaired in another NINA on this PC
                 TickHeartbeat(now);
                 AttachPendingHooks();
                 ResolveSetup();
@@ -1722,8 +1798,9 @@ namespace NightManager.Plugin.Runtime {
                     NauticalDawn = Utc(data.NauticalTwilightRiseAndSet?.Rise),
                     Sunrise = Utc(data.SunRiseAndSet?.Rise),
                     MoonIllumination = data.Illumination is double illumination ? Math.Round(illumination, 3) : null,
-                    Latitude = astrometry is null ? null : Math.Round(astrometry.Latitude, 3),
-                    Longitude = astrometry is null ? null : Math.Round(astrometry.Longitude, 3),
+                    // Two decimals (about 1 km): enough for the weather and the night's times, not for a street address.
+                    Latitude = astrometry is null ? null : Math.Round(astrometry.Latitude, 2),
+                    Longitude = astrometry is null ? null : Math.Round(astrometry.Longitude, 2),
                     Elevation = astrometry is null ? null : Math.Round(astrometry.Elevation),
                     UtcOffsetMinutes = (int)Math.Round(TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes)
                 };
@@ -1765,7 +1842,8 @@ namespace NightManager.Plugin.Runtime {
             NinaVersion = CoreUtil.Version,
             MachineName = Environment.MachineName,
             // Linked optical paths never offer mount/dome actions; their main rig does.
-            AllowedCommands = CommandProcessor.AlwaysAllowed.Concat(Settings.AllowedCommands)
+            // What may really be asked of this rig: the types that need no tick, and the ticked ones (pause and plans included).
+            AllowedCommands = CommandProcessor.AlwaysAllowed.Concat(Settings.EffectiveAllowedCommands())
                 .Where(c => Setup?.ControlsMount != false || !CommandProcessor.MountLevel.Contains(c))
                 .Distinct()
                 .ToList(),
@@ -1774,7 +1852,7 @@ namespace NightManager.Plugin.Runtime {
             DataOff = Settings.DataOff(),
             Equipment = BuildEquipment(),
             LocalLink = LocalLinkInfo(),
-            PcNetwork = PcNetwork(),
+            PcNetwork = PcNetworkIfShared(),
         };
 
         /// <summary>Optional data the owner switched off in the app, as the backend last said.</summary>
@@ -1806,6 +1884,9 @@ namespace NightManager.Plugin.Runtime {
         };
 
         private void Enqueue(IngestItem item) {
+            // Event texts and command results often carry an exception's or NINA's own words: folders, the Windows
+            // user name and the PC's name are taken out here, the one place everything queued passes.
+            item = NightManager.Core.Privacy.PathScrubber.Clean(item);
             try {
                 sync?.Enqueue(item);
             } catch (Exception ex) {

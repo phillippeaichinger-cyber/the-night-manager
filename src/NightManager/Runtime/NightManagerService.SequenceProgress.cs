@@ -228,7 +228,7 @@ namespace NightManager.Plugin.Runtime {
                         new Dictionary<string, object> { ["file"] = name, ["notRestored"] = notRestored.Count }));
                 }
             } catch (Exception ex) {
-                progressNote = $"The saved progress of \"{name}\" couldn't be put back ({ex.Message}); it starts from the beginning.";
+                progressNote = $"The saved progress of \"{name}\" couldn't be put back ({NightManager.Core.Privacy.PathScrubber.Scrub(ex.Message)}); it starts from the beginning.";
                 NinaLog.Instance.Error("Sequence progress: restore failed", ex);
             }
         }

@@ -300,9 +300,9 @@ internal static class SyncthingAtBoot {
                 log.Info("Syncthing: a NINA on this PC is already looking after it.");
                 return;
             }
-            var key = string.IsNullOrWhiteSpace(options.ApiKey) ? SyncthingClient.ReadLocalApiKey() : options.ApiKey;
-            if (string.IsNullOrWhiteSpace(key)) {
-                log.Info("Syncthing: no API key found; can't check the upload window.");
+            var key = SyncthingClient.StoredKey(options);
+            if (key is null) {
+                log.Info("Syncthing: no API key in the plugin's settings; can't check the upload window.");
                 return;
             }
             using var client = new SyncthingClient(options.Url, key);

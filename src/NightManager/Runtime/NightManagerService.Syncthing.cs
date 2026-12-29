@@ -142,8 +142,9 @@ namespace NightManager.Plugin.Runtime {
 
         private ISyncthingApi SyncthingApi() {
             var options = FreshSyncthingSettings();
-            var key = string.IsNullOrWhiteSpace(options.ApiKey) ? SyncthingClient.ReadLocalApiKey() : options.ApiKey;
-            if (string.IsNullOrWhiteSpace(key)) {
+            // Only the key the user stored: Syncthing's own file is read by the options button alone.
+            var key = SyncthingClient.StoredKey(options);
+            if (key is null) {
                 return null;
             }
             if (syncthingClient is null || syncthingClientFor != (options.Url, key)) {

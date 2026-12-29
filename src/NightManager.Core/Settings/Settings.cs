@@ -59,6 +59,34 @@ public sealed record InstallationSettings {
     /// </summary>
     public bool RemoteObservatory { get; init; }
 
+    /// <summary>
+    /// The local Wi-Fi link: phones on this PC's own network connect straight to it. Off until ticked. It listens only
+    /// when this is true, the PC is paired and <see cref="RemoteObservatory"/> is off (<see cref="LocalLinkWanted"/>).
+    /// Null only for a settings file from before the tick existed, until the plugin has decided it once for that PC
+    /// (<see cref="WithLocalLinkDecided"/>): the link used to run without a tick, so a paired PC keeps it.
+    /// </summary>
+    public bool? LocalLinkEnabled { get; init; } = false;
+
+    /// <summary>
+    /// Let an Observatory Guard wake this PC: sends this PC's network card addresses (MAC and LAN addresses) to the
+    /// server, which is how the Guard knows what to wake and watch. Off until ticked; a settings file from before the
+    /// tick existed keeps what it had (they were always sent), see <see cref="Load"/>.
+    /// </summary>
+    public bool GuardWakeEnabled { get; init; }
+
+    /// <summary>Whether the PC's network card addresses go to the server: for a Guard, or because the local link is on.</summary>
+    public bool SendsPcNetwork(bool localLinkWanted) => GuardWakeEnabled || localLinkWanted;
+
+    /// <summary>Whether the local link may listen at all: ticked, paired, not a remote site, and this rig not paused.</summary>
+    public bool LocalLinkWanted(bool paired, bool rigEnabled = true) => LocalLinkEnabled == true && paired && !RemoteObservatory && rigEnabled;
+
+    /// <summary>
+    /// Decides the tick once for a file from before it existed: on when the PC is paired and not a remote site (the
+    /// link was running there), otherwise off. A file that already has the tick, and a new one, are left as they are.
+    /// </summary>
+    public InstallationSettings WithLocalLinkDecided(bool paired) =>
+        LocalLinkEnabled is null ? this with { LocalLinkEnabled = paired && !RemoteObservatory } : this;
+
     /// <summary>A slow or metered connection (satellite, mobile): live updates every 5 s instead of every second.</summary>
     public bool LowBandwidth { get; init; }
 
@@ -89,7 +117,27 @@ public sealed record InstallationSettings {
         return swapped ? DefaultServiceUrl : trimmed;
     }
 
-    public static InstallationSettings Load(string path) => SettingsFile.Load(path, () => new InstallationSettings()).Normalized();
+    /// <summary>
+    /// Loads this PC's settings. A file written before "Allow control from the app" (Syncthing) existed, or before it
+    /// was off by default, has no such key or has the value its owner left: a missing key reads as it used to (on),
+    /// so nobody who relied on it loses it. A new file gets the new default (off).
+    /// </summary>
+    public static InstallationSettings Load(string path) {
+        var raw = SettingsFile.Raw(path);
+        var loaded = SettingsFile.Load(path, () => new InstallationSettings());
+        if (raw is not null && !SettingsFile.Has(SettingsFile.Child(raw, nameof(Syncthing)), nameof(SyncthingSettings.AllowRemoteControl))) {
+            loaded = loaded with { Syncthing = (loaded.Syncthing ?? new SyncthingSettings()) with { AllowRemoteControl = true } };
+        }
+        // The Guard's tick: missing from a file that already existed reads as it used to be (the addresses were sent).
+        if (raw is not null && !SettingsFile.Has(raw, nameof(GuardWakeEnabled))) {
+            loaded = loaded with { GuardWakeEnabled = true };
+        }
+        // The local link's tick: missing from a file that already existed means "not decided yet" (see the property).
+        if (raw is not null && !SettingsFile.Has(raw, nameof(LocalLinkEnabled))) {
+            loaded = loaded with { LocalLinkEnabled = null };
+        }
+        return loaded.Normalized();
+    }
 
     public void Save(string path) => SettingsFile.Save(path, this);
 
@@ -105,10 +153,13 @@ public sealed record InstallationSettings {
 public sealed record SyncthingSettings {
     public bool Enabled { get; init; }
     public string Url { get; init; } = "http://127.0.0.1:8384";
-    /// <summary>Empty: read from Syncthing's own config.xml on this PC.</summary>
+    /// <summary>Syncthing's API key as the user gave it (pasted, or copied in by the options button). Empty: Syncthing isn't asked anything.</summary>
     public string ApiKey { get; init; } = string.Empty;
-    /// <summary>Let the app pause / resume Syncthing and change the upload window.</summary>
-    public bool AllowRemoteControl { get; init; } = true;
+    /// <summary>
+    /// Let the app pause / resume Syncthing and change the upload window. Off until ticked; a settings file from
+    /// before that keeps what it had (see <see cref="InstallationSettings.Load"/>).
+    /// </summary>
+    public bool AllowRemoteControl { get; init; }
     public Contracts.SyncWindow Window { get; init; } = new();
     /// <summary>Devices the window applies to (names or ids). Empty: every other device.</summary>
     public IReadOnlyList<string> Devices { get; init; } = [];
@@ -170,7 +221,13 @@ public enum RigRole {
 /// the instance that actually controls the mount or dome.
 /// </summary>
 public sealed record RigSettings {
-    public int SchemaVersion { get; init; } = 1;
+    /// <summary>
+    /// 2 since remote actions became opt-in: on a new rig nothing the phone can do to NINA is allowed until ticked.
+    /// A file of version 1 (or with no version) is from before and keeps what it allowed (<see cref="Load"/>).
+    /// </summary>
+    public const int CurrentSchemaVersion = 2;
+
+    public int SchemaVersion { get; init; } = CurrentSchemaVersion;
     public bool Enabled { get; init; } = true;
     /// <summary>Send each sub's figures and grade. Off: alerts and the night's totals still work, but no list of subs.</summary>
     public bool SendSubReports { get; init; } = true;
@@ -180,6 +237,12 @@ public sealed record RigSettings {
     public int ThumbnailQuality { get; init; } = 78;
     /// <summary>Send file names (not paths) with frame metadata. Off = names are replaced by a frame number.</summary>
     public bool SendFileNames { get; init; } = true;
+    /// <summary>
+    /// NINA's warning and error log lines go into a failure report (flight recording). Off: no log line is kept for
+    /// one or sent; the rest of the report (figures, events, devices) still goes. A settings file from before this
+    /// switch reads as ticked.
+    /// </summary>
+    public bool SendNinaLogLines { get; init; } = true;
     /// <summary>Measure tilt, field curvature and collimation from every light frame's stars (about half a second each).</summary>
     public bool OpticsAnalysis { get; init; } = true;
     /// <summary>Second-by-second updates while someone has the app open.</summary>
@@ -233,8 +296,21 @@ public sealed record RigSettings {
     /// <summary>Push a notification when an autofocus run starts (tap to watch the curve).</summary>
     public bool NotifyAutofocus { get; init; } = true;
 
-    /// <summary>Plans built on the phone may be added to this NINA's sequence or library.</summary>
-    public bool AllowPlansFromApp { get; init; } = true;
+    /// <summary>Plans built on the phone may be added to this NINA's sequence or library. Off until ticked.</summary>
+    public bool AllowPlansFromApp { get; init; }
+
+    /// <summary>
+    /// "Pause and finish from the phone": pause, resume, finish the night, and answering or acknowledging the
+    /// sequence's own phone instructions (<see cref="Contracts.CommandTypes.PhoneControl"/>). Off until ticked; before this
+    /// tick existed these were always allowed, so a settings file from then reads as ticked.
+    /// </summary>
+    public bool AllowPhoneControl { get; init; }
+
+    /// <summary>
+    /// This rig's settings came from before remote actions were opt-in and its owner has not yet been shown what the
+    /// phone can still do here (<see cref="RemoteAccess.UpgradeNotice"/>). Cleared once shown.
+    /// </summary>
+    public bool UpgradeNoticeOwed { get; init; }
 
     /// <summary>The phone may start the Advanced Sequence after loading a plan (off unless you tick it).</summary>
     public bool AllowStartFromApp { get; init; }
@@ -263,10 +339,63 @@ public sealed record RigSettings {
         return off;
     }
 
-    /// <summary>Loads the rig's settings; a new rig starts from <paramref name="seedPath"/> (e.g. pre-rig settings) when present.</summary>
+    /// <summary>What a rig allowed by default before remote actions were opt-in: used only for keys missing from an old file.</summary>
+    internal static readonly IReadOnlyList<string> LegacyDefaultAllowed = [Contracts.CommandTypes.Ping, Contracts.CommandTypes.AbortSequence];
+
+    /// <summary>
+    /// Loads the rig's settings; a new rig starts from <paramref name="seedPath"/> (e.g. pre-rig settings) when present.
+    /// <para>
+    /// Remote actions are opt-in from schema 2. The file is written in full, so a choice and a default look the same
+    /// in it; what can be told apart is a file from before (version 1 or none) and a new one:
+    /// </para>
+    /// <list type="bullet">
+    /// <item>A file from before keeps every value it has. A key it lacks takes the default of its day (abort allowed,
+    /// plans from the app on), never the new one. Pause, resume and finish, which had no tick then and always worked,
+    /// are ticked. The owner is owed one notice of what the phone can do. It is saved as version 2.</item>
+    /// <item>A new rig (no file, and no rig settings in the seed) gets the new defaults: nothing remote allowed.</item>
+    /// </list>
+    /// </summary>
     public static RigSettings Load(string path, string? seedPath = null) {
+        // Looked at before deserialising: afterwards a missing key and a default can't be told apart.
+        var raw = SettingsFile.Raw(path);
+        if (raw is null && !File.Exists(path) && seedPath is not null && SettingsFile.Raw(seedPath) is { } seed && HasRigKeys(seed)) {
+            raw = seed; // the first, single-rig build kept the rig's settings in the PC's file
+        }
+        var before = raw is not null && SettingsFile.Version(raw) < CurrentSchemaVersion;
+
         var factory = () => seedPath is not null && File.Exists(seedPath) ? SettingsFile.Load(seedPath, () => new RigSettings()) : new RigSettings();
-        return SettingsFile.Load(path, factory).Normalized();
+        var loaded = SettingsFile.Load(path, factory);
+        var upgraded = before ? loaded with {
+            SchemaVersion = CurrentSchemaVersion,
+            AllowedCommands = SettingsFile.Has(raw, nameof(AllowedCommands)) ? loaded.AllowedCommands : LegacyDefaultAllowed,
+            AllowPlansFromApp = !SettingsFile.Has(raw, nameof(AllowPlansFromApp)) || loaded.AllowPlansFromApp,
+            AllowPhoneControl = !SettingsFile.Has(raw, nameof(AllowPhoneControl)) || loaded.AllowPhoneControl,
+            UpgradeNoticeOwed = true,
+        } : loaded with { SchemaVersion = CurrentSchemaVersion }; // a seed that is only the PC's file carries its own version
+        upgraded = upgraded.Normalized();
+        if (before || loaded.SchemaVersion != CurrentSchemaVersion) {
+            upgraded.Save(path);
+        }
+        return upgraded;
+    }
+
+    /// <summary>The PC's settings file holds rig settings too only when it comes from the first, single-rig build.</summary>
+    private static bool HasRigKeys(System.Text.Json.Nodes.JsonObject raw) =>
+        RigOnlyKeys.Any(key => SettingsFile.Has(raw, key));
+
+    private static readonly IReadOnlyList<string> RigOnlyKeys = typeof(RigSettings).GetProperties().Select(p => p.Name)
+        .Except(typeof(InstallationSettings).GetProperties().Select(p => p.Name), StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>
+    /// Everything the phone may ask of this rig that needs a tick, as command types: the ticked actions, plus pause,
+    /// resume, finish and answers when <see cref="AllowPhoneControl"/> is on, plus the plan commands when
+    /// <see cref="AllowPlansFromApp"/> is on. The command gate uses this, and it is what the server is told.
+    /// </summary>
+    public IReadOnlySet<string> EffectiveAllowedCommands() {
+        var set = new HashSet<string>(AllowedCommands ?? [], StringComparer.Ordinal);
+        if (AllowPhoneControl) set.UnionWith(Contracts.CommandTypes.PhoneControl); else set.ExceptWith(Contracts.CommandTypes.PhoneControl);
+        if (AllowPlansFromApp) set.UnionWith(Contracts.CommandTypes.Plans); else set.ExceptWith(Contracts.CommandTypes.Plans);
+        return set;
     }
 
     public void Save(string path) => SettingsFile.Save(path, this);
@@ -283,6 +412,32 @@ public sealed record RigSettings {
 
 internal static class SettingsFile {
     private static readonly JsonSerializerOptions Indented = new(NmJson.Options) { WriteIndented = true };
+
+    /// <summary>The file as written, for telling a missing key from a default. Null when there is no file or it can't be read.</summary>
+    public static System.Text.Json.Nodes.JsonObject? Raw(string path) {
+        try {
+            return File.Exists(path) ? System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path)) as System.Text.Json.Nodes.JsonObject : null;
+        } catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) {
+            return null;
+        }
+    }
+
+    /// <summary>Whether the file has this property (names are matched as the reader does: any letter case).</summary>
+    public static bool Has(System.Text.Json.Nodes.JsonObject? raw, string property) =>
+        raw is not null && raw.Any(p => string.Equals(p.Key, property, StringComparison.OrdinalIgnoreCase) && p.Value is not null);
+
+    public static System.Text.Json.Nodes.JsonObject? Child(System.Text.Json.Nodes.JsonObject? raw, string property) =>
+        raw?.FirstOrDefault(p => string.Equals(p.Key, property, StringComparison.OrdinalIgnoreCase)).Value as System.Text.Json.Nodes.JsonObject;
+
+    /// <summary>The file's schema version; a file without one is from the first builds (1).</summary>
+    public static int Version(System.Text.Json.Nodes.JsonObject raw) {
+        var node = raw.FirstOrDefault(p => string.Equals(p.Key, "schemaVersion", StringComparison.OrdinalIgnoreCase)).Value;
+        try {
+            return node is System.Text.Json.Nodes.JsonValue value && value.TryGetValue<int>(out var version) ? version : 1;
+        } catch (Exception) {
+            return 1;
+        }
+    }
 
     public static T Load<T>(string path, Func<T> createDefault) where T : class {
         try {

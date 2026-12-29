@@ -300,7 +300,7 @@ public sealed class SessionTracker {
             if (temperature is > -60 and < 60) current.DriftTemperature = Math.Round(temperature.Value, 1);
             if (elevation is > -500 and < 6000) current.DriftElevation = Math.Round(elevation.Value);
             current.Drift.Add(segment);
-            current.DriftLatitude = latitude ?? current.DriftLatitude;
+            current.DriftLatitude = (latitude is double lat ? Math.Round(lat, 2) : (double?)null) ?? current.DriftLatitude; // about 1 km, like the site's position
             if (guideRate is > 0) current.DriftGuideRate = guideRate;
             current.DriftRateAssumed |= rateAssumed;
         }

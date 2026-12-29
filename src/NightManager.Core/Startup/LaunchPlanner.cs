@@ -26,6 +26,11 @@ public static class LaunchPlanner {
         /// is then started without "--runsequence", and the plugin starts the sequence once the progress is back.
         /// </summary>
         public Func<string, string, bool> RestoreFirst { get; init; } = (_, _) => false;
+        /// <summary>
+        /// Turns what the plan names (a code, or a full path from an older plan) into a file on this PC, or null when
+        /// it isn't in this PC's list (<see cref="SequenceCodes.Resolve"/>).
+        /// </summary>
+        public Func<string, string?> ResolveSequence { get; init; } = path => path;
     }
 
     public static IReadOnlyList<LaunchStep> Plan(Context c) {
@@ -55,8 +60,11 @@ public static class LaunchPlanner {
             }
 
             string? note = null;
-            var sequence = string.IsNullOrWhiteSpace(p.SequencePath) ? null : p.SequencePath;
-            if (sequence is not null && !c.FileExists(sequence)) {
+            var asked = string.IsNullOrWhiteSpace(p.SequencePath) ? null : p.SequencePath;
+            var sequence = asked is null ? null : c.ResolveSequence(asked);
+            if (asked is not null && sequence is null) {
+                note = $"{SequenceCodes.NotListed}, so NINA starts without it.";
+            } else if (sequence is not null && !c.FileExists(sequence)) {
                 note = $"The sequence {Path.GetFileName(sequence)} wasn't found, so NINA starts without it.";
                 sequence = null;
             }

@@ -53,7 +53,8 @@ public static class EquipmentActions {
         new("mount.centre", CommandTypes.Move, false, NeedsMount: true),
         new("mount.tracking", CommandTypes.Move, false, NeedsMount: true),
         new("mount.stop", CommandTypes.Move, true, NeedsMount: true),
-        // Dome (closing is always allowed: it's the safe way)
+        // Dome (closing may be asked for while a sequence runs, but only happens when the mount is confirmed parked: RoofGuard;
+        // parking the dome follows the same rule, because it closes the shutter on some drivers)
         new("dome.open", CommandTypes.Move, false, NeedsMount: true),
         new("dome.close", CommandTypes.Move, true, NeedsMount: true),
         new("dome.park", CommandTypes.Move, false, NeedsMount: true),

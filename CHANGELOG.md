@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.6 (29 Dec 2026)
+
+- **Every remote action is off until you tick it.** On a new install the phone can change nothing on the PC: abort, pause and finish, plans from the app, stop guiding, park, roof, camera, safe shutdown, equipment, moving and sorting rejects each have a tick in the options, per NINA profile, shown again when you pair. Installs from before 2.5.6 keep the choices they had and see a notice, in NINA and at the top of the options page, until that page has been opened. The plugin's phone-dependent sequence items show a warning in NINA while their tick is off.
+- **The roof never closes over an unparked mount.** Closing the roof or dome, and parking the dome, from the phone need the mount connected and reporting parked. If the park fails, safe shutdown leaves the roof alone and still warms the camera.
+- **The home Wi-Fi link is off until you tick it**, and it now limits connections, drops slow requests and blocks an address after repeated failed sign-ins.
+- **Less is sent.** The site's position goes to two decimals (about 1 km). The PC's network card and local addresses go only with the Guard wake tick or the home Wi-Fi link. Folder paths are cut to the file name in NINA log lines, events, command results and status texts, which takes the Windows user name in them out too. A new tick, *Data and privacy → Send NINA's log lines with failure reports* (on unless you untick it), stops log lines being kept or sent. Saved sequence files are sent as a short code and the file name. The names of the PC's NINA profiles and sequence files are sent only while the Startup helper is on. The Syncthing key is read from Syncthing's file only when you press the button, and control of Syncthing from the app is off on a new install.
+- **Public parts of NINA only** for the sequencer: no private fields are read. Templates, starting a saved file, starting polar alignment and refreshing the instruction catalogue work once a sequence has started or finished since NINA opened. NINA's status-bar wording is no longer copied; the app shows the running instruction instead.
+- **Builds:** release archives are built by GitHub Actions from the tagged public source, the NINA 3.3 build has its own version number (2.5.6.1), and the licence texts of the bundled libraries are in `licenses`.
+
 ## 2.5.5 (28 Dec 2026)
 
 - **A switch for research data:** *Options → The Night Manager → Data and privacy → Share focus and optics data for research*. Ticked as before; untick it and this rig's focus and optics measurements are no longer copied into our research data, and what is held for the rig is deleted. A link beside it opens the page that says how research data is used.

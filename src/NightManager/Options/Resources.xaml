@@ -145,7 +145,7 @@
 
     <!-- Key is replaced at runtime with "<plugin name>_Options" (see Resources.xaml.cs). -->
     <DataTemplate x:Key="OptionsTemplate">
-        <StackPanel Margin="0,4,14,14" Width="1060" HorizontalAlignment="Left" DataContext="{Binding Options}">
+        <StackPanel Margin="0,4,14,14" Width="1060" HorizontalAlignment="Left" DataContext="{Binding Options}" Loaded="OptionsPageLoaded">
 
             <!-- ============================== Header: what's happening ============================== -->
             <Border Style="{StaticResource NightManager_Card}" Padding="22,20">
@@ -438,6 +438,96 @@
                                 </DockPanel>
                             </Border>
 
+                            <!-- Just paired: nothing remote is allowed until it is ticked here, so the choice is shown straight away. -->
+                            <Border Style="{StaticResource NightManager_Row}"
+                                    Visibility="{Binding ShowRemoteChoices, Converter={StaticResource NightManager_BoolToVisibility}}">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Command="{Binding DoneRemoteChoicesCommand}" MinWidth="90" Height="32" VerticalAlignment="Center" Margin="16,0,0,0">
+                                            <TextBlock Text="Done" Margin="14,0" />
+                                        </Button>
+                                        <StackPanel>
+                                            <TextBlock Text="What may the phone do to this NINA?" Style="{StaticResource NightManager_Label}" FontWeight="SemiBold" />
+                                            <TextBlock Text="Watching the night needs none of these. Each one is off until you tick it here, and you can change them at any time under Remote actions below." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                    <StackPanel Margin="0,8,0,0">
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowPhoneControl}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Pause and finish from the phone" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Pause, Resume and Finish night in the app, and your answers to the sequence's phone instructions (Ask my phone, Wait for go, Wake me up)." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowAbortSequence}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Abort the running sequence" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Stops the sequence where it is. The end-of-sequence steps do not run." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowStopGuiding}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Stop guiding" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Tells the guider to stop." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowParkMount}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Park the mount" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Only tick this if parking unwatched is safe for your setup (cables, roof clearance)." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowCloseDome}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Close the dome or roof" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Only ever closes once the mount is confirmed parked." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowWarmCamera}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Warm the camera" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Warms the sensor up gradually." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowSafeShutdown}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Safe shutdown" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Abort, stop guiding, park, close and warm in one tap, each step only if that equipment is connected." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                        <Border Style="{StaticResource NightManager_Row}">
+                                            <DockPanel>
+                                                <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowPlansFromApp}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                                <StackPanel>
+                                                    <TextBlock Text="Plans from the app" Style="{StaticResource NightManager_Label}" />
+                                                    <TextBlock Text="Plans built on the phone can be sent to NINA's sequencer. The loaded sequence is shared with the app for this." Style="{StaticResource NightManager_Hint}" />
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Send a test alert: proves the chain from this PC to the lock screen, step by step. -->
                             <Border Style="{StaticResource NightManager_Row}"
                                     Visibility="{Binding IsPaired, Converter={StaticResource NightManager_BoolToVisibility}}">
@@ -597,7 +687,7 @@
                         <TextBlock Text="&#xE72E;" Style="{StaticResource NightManager_SectionIcon}" />
                         <StackPanel>
                             <TextBlock Text="What gets sent" Style="{StaticResource NightManager_SectionTitle}" />
-                            <TextBlock Text="Status, equipment, weather, safety, alerts and the night's totals always go to the app. Everything below is optional: untick it and it is not collected or sent at all." Style="{StaticResource NightManager_SectionSubtitle}" MaxWidth="760" HorizontalAlignment="Left" />
+                            <TextBlock Text="Status, equipment, weather, safety, alerts, the night's totals, the site's position (to about 1 km) and this PC's name always go to the app. Everything below is optional: untick it and it is not collected or sent at all." Style="{StaticResource NightManager_SectionSubtitle}" MaxWidth="760" HorizontalAlignment="Left" />
                         </StackPanel>
                     </StackPanel>
                     <Border Style="{StaticResource NightManager_Card}">
@@ -706,6 +796,15 @@
                             </Border>
                             <Border Style="{StaticResource NightManager_Row}">
                                 <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding SendNinaLogLines}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Send NINA's log lines with failure reports" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="NINA's warning and error lines from the minutes around a failure, with folder paths cut to the file name. Off: the failure report is still sent, without any log lines." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
                                     <TextBox DockPanel.Dock="Right" Width="260" Height="30" VerticalContentAlignment="Center" Text="{Binding CalibrationFolder, UpdateSourceTrigger=LostFocus}" />
                                     <StackPanel>
                                         <TextBlock Text="Calibration library folder (optional)" Style="{StaticResource NightManager_Label}" />
@@ -718,7 +817,7 @@
                                     <CheckBox DockPanel.Dock="Right" IsChecked="{Binding WriteCullList}" VerticalAlignment="Center" Margin="16,0,0,0" />
                                     <StackPanel>
                                         <TextBlock Text="Write a cull list when the night ends" Style="{StaticResource NightManager_Label}" />
-                                        <TextBlock Text="A CSV with every frame's grade and a list of subs flagged for rejection, next to the images. Nothing is ever deleted or moved." Style="{StaticResource NightManager_Hint}" />
+                                        <TextBlock Text="A CSV with every frame's grade and a list of subs flagged for rejection, next to the images. Nothing is deleted; subs are moved only if you tick &quot;Move rejected subs&quot; under Remote actions and press it in the app." Style="{StaticResource NightManager_Hint}" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -745,6 +844,8 @@
                                 <StackPanel>
                                     <TextBlock Text="Dual-band filters (colour cameras)" Style="{StaticResource NightManager_Label}" />
                                     <TextBlock Text="Subs through a dual-band filter (Hα + [O III]: NBZ, L-eXtreme, ALP-T, Duo, ...) are graded per channel: Hα from the red pixels, [O III] from the greens and blue. Auto goes by the filter's name." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" MaxWidth="560" HorizontalAlignment="Left" />
+                                    <TextBlock Text="{Binding NoProfileFiltersNote}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" Margin="0,6,0,0"
+                                               Visibility="{Binding NoProfileFiltersNote, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
                                     <ItemsControl ItemsSource="{Binding DualBandFilterRows}" Margin="0,6,0,0">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
@@ -854,7 +955,7 @@
                         <TextBlock Text="&#xE703;" Style="{StaticResource NightManager_SectionIcon}" />
                         <StackPanel>
                             <TextBlock Text="Remote actions" Style="{StaticResource NightManager_SectionTitle}" />
-                            <TextBlock Text="Only what's switched on here can be triggered from a phone, and only for this rig. Every action is logged and confirmed back to the app." Style="{StaticResource NightManager_SectionSubtitle}" MaxWidth="760" HorizontalAlignment="Left" />
+                            <TextBlock Text="A phone can make NINA or the equipment act only through what's switched on here, and only for this rig. Checks and advice (readiness, sub length, focus) and the plugin's own settings need no tick. Every action is logged and confirmed back to the app." Style="{StaticResource NightManager_SectionSubtitle}" MaxWidth="760" HorizontalAlignment="Left" />
                         </StackPanel>
                     </StackPanel>
                     <Border Style="{StaticResource NightManager_Card}">
@@ -867,6 +968,18 @@
                                                    Text="Make sure parking and closing are safe for your setup (cables, roof clearance) before allowing them. With several scopes on one mount, allow mount and dome actions only on the NINA that controls them." />
                                     </DockPanel>
                                 </Border>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}" Visibility="{Binding RemoteUpgradeNotice, Converter={StaticResource NightManager_EmptyToCollapsed}}">
+                                <TextBlock Text="{Binding RemoteUpgradeNotice}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowPhoneControl}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Pause and finish from the phone" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Pause, Resume and Finish night in the app, and your answers to the sequence's phone instructions (Ask my phone, Wait for go, Wake me up)." Style="{StaticResource NightManager_Hint}" />
+                                    </StackPanel>
+                                </DockPanel>
                             </Border>
                             <Border Style="{StaticResource NightManager_Row}">
                                 <DockPanel>
@@ -922,7 +1035,7 @@
                                     <CheckBox DockPanel.Dock="Right" IsChecked="{Binding AllowMove}" VerticalAlignment="Center" Margin="16,0,0,0" />
                                     <StackPanel>
                                         <TextBlock Text="Move the mount and dome" Style="{StaticResource NightManager_Label}" />
-                                        <TextBlock Text="From the phone: unpark, slew, slew and centre, home, tracking, open the dome, polar alignment and starting the sequence. Only tick this if moving the telescope unwatched is safe (cables, roof, pier clearance). Stop and close always work." Style="{StaticResource NightManager_Hint}" />
+                                        <TextBlock Text="From the phone: unpark, slew, slew and centre, home, tracking, open the dome, polar alignment and starting the sequence. Only tick this if moving the telescope unwatched is safe (cables, roof, pier clearance). Stop also works while a sequence runs; so does closing the dome, but only once the mount is confirmed parked." Style="{StaticResource NightManager_Hint}" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -1005,18 +1118,37 @@
                         <TextBlock Text="&#xE701;" Style="{StaticResource NightManager_SectionIcon}" />
                         <StackPanel>
                             <TextBlock Text="Home Wi-Fi link" Style="{StaticResource NightManager_SectionTitle}" />
-                            <TextBlock Text="When your phone is on the same home network as this PC, it gets live data and sharper sub previews straight from here. Away from home, and for collaborators elsewhere, everything goes through the server as usual. Never over a VPN such as Tailscale. Shared by every NINA on this PC." Style="{StaticResource NightManager_SectionSubtitle}" MaxWidth="760" HorizontalAlignment="Left" />
+                            <TextBlock Text="Off until you tick it. When your phone is on the same home network as this PC, it gets live data and sharper sub previews straight from here, and keeps working when the internet is down. Away from home, and for collaborators elsewhere, everything goes through the server as usual. Never over a VPN such as Tailscale. Shared by every NINA on this PC." Style="{StaticResource NightManager_SectionSubtitle}" MaxWidth="760" HorizontalAlignment="Left" />
                         </StackPanel>
                     </StackPanel>
                     <Border Style="{StaticResource NightManager_Card}" Margin="0,0,0,26">
                         <StackPanel>
                             <Border Style="{StaticResource NightManager_FirstRow}">
                                 <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding LocalLinkEnabled}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Let phones on this network connect to this PC" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Only tick this on a home network you trust. This PC then listens on that network (port 47950 or the next free one) once it is paired; only signed requests from your observatory's members are answered. While it is off, nothing listens and the server is told nothing about this PC's network." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                        <!-- One short line: the section above already explains the link. -->
+                                        <TextBlock Text="{Binding LocalLinkStatus}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
                                     <CheckBox DockPanel.Dock="Right" IsChecked="{Binding RemoteObservatory}" VerticalAlignment="Center" Margin="16,0,0,0" />
                                     <StackPanel>
                                         <TextBlock Text="Remote site" Style="{StaticResource NightManager_Label}" />
-                                        <!-- One short line: the section above already explains the link. -->
-                                        <TextBlock Text="{Binding LocalLinkStatus}" Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                        <TextBlock Text="A hosted pier or a site away from home: the link stays off whatever the tick above says." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource NightManager_Row}">
+                                <DockPanel>
+                                    <CheckBox DockPanel.Dock="Right" IsChecked="{Binding GuardWakeEnabled}" VerticalAlignment="Center" Margin="16,0,0,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="Let an Observatory Guard wake this PC" Style="{StaticResource NightManager_Label}" />
+                                        <TextBlock Text="Sends this PC's network card addresses (MAC and local network addresses) to our server, so that a Guard at your site can wake and watch this PC. Leave it off if you have no Guard." Style="{StaticResource NightManager_Hint}" TextWrapping="Wrap" />
                                     </StackPanel>
                                 </DockPanel>
                             </Border>
@@ -1115,12 +1247,21 @@
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
                                         <TextBlock Text="Address" Style="{StaticResource NightManager_Label}" VerticalAlignment="Center" Margin="0,0,16,0" />
                                         <TextBox Grid.Column="1" Text="{Binding SyncthingUrl}" FontFamily="Consolas" Height="30" VerticalContentAlignment="Center" />
                                         <TextBlock Grid.Row="1" Text="API key" Style="{StaticResource NightManager_Label}" VerticalAlignment="Center" Margin="0,8,16,0" />
                                         <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding SyncthingApiKey}" FontFamily="Consolas" Height="30" VerticalContentAlignment="Center" Margin="0,8,0,0"
-                                                 ToolTip="Leave empty to read it from Syncthing on this PC. Otherwise: Syncthing → Actions → Settings → GUI → API Key." />
+                                                 ToolTip="Paste it from Syncthing → Actions → Settings → GUI → API Key, or press the button below. The plugin never reads Syncthing's files by itself." />
+                                        <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,8,0,0">
+                                            <Button Command="{Binding ReadSyncthingKeyCommand}" Height="30" VerticalAlignment="Center"
+                                                    ToolTip="Reads the API key from Syncthing's own settings file on this PC and stores it in the plugin's settings. Only when you press this.">
+                                                <TextBlock Text="Read the key from Syncthing on this PC" Margin="14,0" />
+                                            </Button>
+                                            <TextBlock Text="{Binding SyncthingKeyMessage}" Style="{StaticResource NightManager_Hint}" VerticalAlignment="Center" Margin="12,0,0,0" TextWrapping="Wrap" MaxWidth="420"
+                                                       Visibility="{Binding SyncthingKeyMessage, Converter={StaticResource NightManager_EmptyToCollapsed}}" />
+                                        </StackPanel>
                                     </Grid>
                                 </Border>
                             </StackPanel>

@@ -114,6 +114,7 @@ namespace NightManager.Plugin.Runtime {
                 lock (exposureGate) readNoise = History().ReadNoiseFor(setting);
                 if (metrics.ExposureSeconds is not double seconds || seconds <= 0
                     || !noiseInFlight.TryRemove(e.MetaData.Image.ExposureStart.ToUniversalTime().Ticks, out var task)
+                    // Bounded wait on a pool thread (the frame's own Task.Run from OnImageSaved), never NINA's UI thread.
                     || !task.Wait(TimeSpan.FromSeconds(10)) || task.Result is not { } measured) {
                     return (null, readNoise);
                 }
@@ -175,14 +176,14 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>The app's filter choices: NINA filter name → bandwidth (nm). Kept with this rig's settings.</summary>
-        private string SetFilterBandwidths(RemoteCommand command) {
+        private async Task<string> SetFilterBandwidthsAsync(RemoteCommand command) {
             var bandwidths = new Dictionary<string, double>(StringComparer.Ordinal);
             foreach (var (name, value) in command.Args ?? new Dictionary<string, string>()) {
                 if (!string.IsNullOrWhiteSpace(name) && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var nm) && nm > 0 && nm <= 1000) {
                     bandwidths[name.Trim()] = nm;
                 }
             }
-            ApplySettingsAsync(Settings with { FilterBandwidths = bandwidths }).GetAwaiter().GetResult();
+            await ApplySettingsAsync(Settings with { FilterBandwidths = bandwidths }).ConfigureAwait(false);
             SendExposureAdvice();
             return $"Saved the bandwidths of {bandwidths.Count} filter{(bandwidths.Count == 1 ? "" : "s")}.";
         }
@@ -191,12 +192,12 @@ namespace NightManager.Plugin.Runtime {
         /// The app's hard limits for this setup's subs (<see cref="GradingLimits.Parse"/>): kept with this rig's settings,
         /// applied from the next sub. A value that makes no sense refuses the command and leaves the limits as they were.
         /// </summary>
-        private string SetGradingLimits(RemoteCommand command) {
+        private async Task<string> SetGradingLimitsAsync(RemoteCommand command) {
             var limits = GradingLimits.Parse(command.Args, out var error);
             if (limits is null) {
                 throw new InvalidOperationException(error + " The limits were left as they were.");
             }
-            ApplySettingsAsync(Settings with { GradingLimits = limits }).GetAwaiter().GetResult();
+            await ApplySettingsAsync(Settings with { GradingLimits = limits }).ConfigureAwait(false);
             return limits.IsEmpty ? "Your limits are off." : $"Saved your limits: {limits.Describe()}. They apply from the next sub.";
         }
 

@@ -1,0 +1,101 @@
+# Publishes a release from a tag: the archives are built here, from the tagged commit, by build/package.sh.
+#
+# Tag and versions: Plugin.props holds the version of the NINA 3.2 build, a.b.c.0; the NINA 3.3 build of the same
+# source is a.b.c.1. The tag is v<a.b.c> (v<a.b.c>.0 is accepted as the same thing). A tag that does not match
+# Plugin.props stops the run before anything is built.
+name: Release
+on:
+  push:
+    tags: ['v[0-9]*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    # See ci.yml for the note on ubuntu-latest.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag must match Plugin.props
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          full="$(sed -n 's:.*<Version Condition=[^>]*>\([0-9][0-9.]*\)</Version>.*:\1:p' Plugin.props | head -1)"
+          short="${full%.0}"
+          if [[ ! "$full" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.0$ ]]; then
+            echo "Plugin.props: the version must be a.b.c.0 (found '$full')." >&2; exit 1
+          fi
+          if [[ "$TAG" != "v$short" && "$TAG" != "v$full" ]]; then
+            echo "Tag $TAG does not match Plugin.props ($full): expected v$short." >&2; exit 1
+          fi
+          echo "version=$short" >> "$GITHUB_OUTPUT"
+          echo "Releasing $short: NINA 3.2 build $short.0, NINA 3.3 build $short.1, from $GITHUB_SHA"
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+          dotnet-version: '8.0.x'
+      - name: Build, test and pack (NINA 3.2 and 3.3)
+        shell: bash
+        env:
+          NM_SOURCE_COMMIT: ${{ github.sha }}
+        run: build/package.sh live artifacts/build
+      - name: Name the files as the release has them
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The two archives people download by hand keep one name from release to release, so the install page's
+          # links to the latest release always work; the two for NINA's plugin manager carry the version.
+          mkdir -p artifacts/release
+          cp "artifacts/build/NightManager-$VERSION-NINA3.2.zip" artifacts/release/NightManager-NINA3.2.zip
+          cp "artifacts/build/NightManager-$VERSION-NINA3.3.zip" artifacts/release/NightManager-NINA3.3.zip
+          cp "artifacts/build/NightManager-$VERSION-NINA3.2-manager.zip" "artifacts/build/NightManager-$VERSION-NINA3.3-manager.zip" artifacts/release/
+          cd artifacts/release
+          sha256sum NightManager-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-files
+          path: artifacts/release/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-files
+          path: release
+      - name: Check the files, then create the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd release
+          sha256sum -c SHA256SUMS.txt
+          notes="The Night Manager plugin for NINA, version $VERSION. Built by this repository's Release workflow from tag $TAG (commit $GITHUB_SHA).
+
+          - **NightManager-NINA3.2.zip**: NINA 3.2 (the current release). Most people want this one. Plugin version $VERSION.0.
+          - **NightManager-NINA3.3.zip**: NINA 3.3 nightlies. Plugin version $VERSION.1.
+          - The two -manager.zip files are the same plugin as NINA's plugin manager installs it.
+          - SHA256SUMS.txt lists the checksums of the four archives.
+
+          Close NINA, unzip into %LOCALAPPDATA%\\NINA\\Plugins\\3.0.0\\ (so you get a folder called \"The Night Manager\"), then start NINA.
+          What changed: CHANGELOG.md in this repository."
+          notes="$(printf '%s\n' "$notes" | sed 's/^          //')"
+          gh release create "$TAG" --verify-tag --title "The Night Manager $VERSION" --notes "$notes" \
+            NightManager-NINA3.2.zip NightManager-NINA3.3.zip \
+            "NightManager-$VERSION-NINA3.2-manager.zip" "NightManager-$VERSION-NINA3.3-manager.zip" SHA256SUMS.txt

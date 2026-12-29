@@ -145,5 +145,6 @@ public class PlanGateTests {
         public Task CloseDomeAsync(CancellationToken token) => Task.CompletedTask;
         public Task WarmCameraAsync(CancellationToken token) => Task.CompletedTask;
         public bool IsAvailable(string commandType) => true;
+        public bool MountConfirmedParked() => true;
     }
 }

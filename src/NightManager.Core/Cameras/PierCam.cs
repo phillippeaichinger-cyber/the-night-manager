@@ -34,7 +34,7 @@ public sealed record PierCamReply {
     /// <summary>The pier camera is open in the helper after this request (false after any failure: it was let go).</summary>
     public bool Opened { get; init; }
 
-    public static PierCamReply Fail(string error) => new() { Ok = false, Error = error };
+    public static PierCamReply Fail(string error) => new() { Ok = false, Error = Privacy.PathScrubber.Scrub(error) }; // shown in the app
 }
 
 /// <summary>What the plugin remembers about one ZWO pier camera between ticks.</summary>

@@ -370,6 +370,7 @@ public static class Remote {
         public Task CloseDomeAsync(CancellationToken token) => Task.CompletedTask;
         public Task WarmCameraAsync(CancellationToken token) => Task.CompletedTask;
         public bool IsAvailable(string commandType) => commandType == CommandTypes.Ping;
+        public bool MountConfirmedParked() => false;
     }
 
     private sealed class FileLog(string path) : INmLog, IDisposable {

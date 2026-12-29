@@ -15,10 +15,12 @@ namespace NightManager.Plugin.Runtime {
         private int cataloguing;
 
         private string CatalogHashPath => Path.Combine(dataDirectory, "catalog-hash.txt");
+        /// <summary>The last catalogue that could be built, for the time before a sequence has run in this session.</summary>
+        private string CatalogCachePath => Path.Combine(dataDirectory, "catalog.json");
         private DateTimeOffset nextExport = DateTimeOffset.MinValue;
         private int exporting;
 
-        private string HandlePlanCommand(RemoteCommand command) {
+        private async Task<string> HandlePlanCommandAsync(RemoteCommand command) {
             if (!Settings.AllowPlansFromApp) {
                 throw new InvalidOperationException("Plans from the app are turned off in NINA (Options → Plugins → The Night Manager).");
             }
@@ -30,6 +32,14 @@ namespace NightManager.Plugin.Runtime {
             }
             switch (command.Type) {
                 case CommandTypes.ReadCatalog:
+                    if (!trees.FactoryKnown) {
+                        // NINA's catalogue can't be read yet: the copy saved the last time it could is served.
+                        var saved = NightManager.Core.Sequencing.SeqCatalogCache.Load(CatalogCachePath)
+                            ?? throw new InvalidOperationException(NightManager.Core.Sequencing.SequencerRoutes.FactoryNotYet);
+                        Enqueue(new SequencerCatalogItem { Id = SyncEngine.NewId(), Timestamp = DateTimeOffset.UtcNow, Catalog = saved.Catalog });
+                        sync?.Wake();
+                        return NightManager.Core.Sequencing.SeqCatalogCache.FromLastSession(saved.Catalog.Entities.Count, saved.SavedAt);
+                    }
                     var catalog = SendCatalog(force: true);
                     return $"Sent the sequencer catalog: {catalog.Entities.Count} items.";
                 case CommandTypes.ReadTemplate:
@@ -42,7 +52,7 @@ namespace NightManager.Plugin.Runtime {
                     var template = SeqTemplate.FromPayload(command.Payload) ?? throw new InvalidOperationException("The template didn't arrive. Send it again.");
                     var templateMode = command.Args is { } a2 && a2.TryGetValue("mode", out var m2) && TemplateModes.All.Contains(m2) ? m2 : TemplateModes.NinaTemplate;
                     var startIt = command.Args is { } b2 && b2.TryGetValue("start", out var s2) && s2 == "true";
-                    var result = trees.Apply(template, templateMode, startIt, Settings.AllowStartFromApp);
+                    var result = await trees.ApplyAsync(template, templateMode, startIt, Settings.AllowStartFromApp).ConfigureAwait(false);
                     var appliedBy = command.IssuedBy is { Length: > 0 } issuer ? $" by {issuer}" : "";
                     Enqueue(Event("sequence.templateApplied", Severity.Info, $"Template \"{template.Name}\" from the app{appliedBy}", result,
                         new Dictionary<string, object> { ["mode"] = templateMode, ["start"] = startIt }));
@@ -60,7 +70,7 @@ namespace NightManager.Plugin.Runtime {
             var plan = SequencePlan.FromPayload(command.Payload) ?? throw new InvalidOperationException("The plan didn't arrive. Send it again.");
             var mode = command.Args is { } a && a.TryGetValue("mode", out var m) && LoadModes.All.Contains(m) ? m : LoadModes.Append;
             var start = command.Args is { } b && b.TryGetValue("start", out var s) && s == "true";
-            var message = planLoader.Load(plan, mode, start, Settings.AllowStartFromApp);
+            var message = await planLoader.LoadAsync(plan, mode, start, Settings.AllowStartFromApp).ConfigureAwait(false);
 
             var by = command.IssuedBy is { Length: > 0 } who ? $" by {who}" : "";
             Enqueue(Event("sequence.planLoaded", Severity.Info, $"Plan \"{plan.Name}\" loaded from the app{by}", message,
@@ -90,6 +100,11 @@ namespace NightManager.Plugin.Runtime {
         /// <summary>Everything this NINA can build, for the phone's editor; only sent when it changed.</summary>
         private SeqCatalog SendCatalog(bool force) {
             var catalog = trees.BuildCatalog();
+            try {
+                NightManager.Core.Sequencing.SeqCatalogCache.Save(CatalogCachePath, catalog, DateTimeOffset.UtcNow);
+            } catch (Exception ex) {
+                NinaLog.Instance.Debug($"Sequencer catalog not saved for next time: {ex.Message}");
+            }
             var last = File.Exists(CatalogHashPath) ? File.ReadAllText(CatalogHashPath).Trim() : null;
             if (force || last != catalog.Hash) {
                 Enqueue(new SequencerCatalogItem { Id = SyncEngine.NewId(), Timestamp = DateTimeOffset.UtcNow, Catalog = catalog });
@@ -102,7 +117,8 @@ namespace NightManager.Plugin.Runtime {
         }
 
         private void MaybeSendCatalog(DateTimeOffset now) {
-            if (sync?.DataOffKnown != true || !DataOn(DataFeatures.Sequence) || trees is null || now < nextCatalog || !SequencerReady() || Interlocked.Exchange(ref cataloguing, 1) == 1) {
+            // Before a sequence has run in this session the catalogue can't be read; the server keeps the last one sent.
+            if (sync?.DataOffKnown != true || !DataOn(DataFeatures.Sequence) || trees is null || !trees.FactoryKnown || now < nextCatalog || !SequencerReady() || Interlocked.Exchange(ref cataloguing, 1) == 1) {
                 return;
             }
             _ = Task.Run(() => {

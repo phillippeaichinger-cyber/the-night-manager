@@ -16,8 +16,8 @@ namespace NightManager.Plugin.Runtime {
 
         private void AttachImagePrepared() {
             var ev = imaging.GetType().GetEvent("ImagePrepared") ?? throw new InvalidOperationException("NINA has no ImagePrepared event");
-            var method = typeof(NightManagerService).GetMethod(nameof(OnImagePreparedRaw), System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-            imagePrepared = Delegate.CreateDelegate(ev.EventHandlerType!, this, method);
+            // Our own handler, handed over as a delegate of the event's type.
+            imagePrepared = Delegate.CreateDelegate(ev.EventHandlerType!, this, ((Action<object, EventArgs>)OnImagePreparedRaw).Method);
             ev.AddEventHandler(imaging, imagePrepared);
         }
 

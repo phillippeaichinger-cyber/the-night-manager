@@ -36,9 +36,8 @@ namespace NightManager.Plugin.Options {
 
         public string ControlSummary {
             get {
-                var allowed = new[] { AllowAbortSequence, AllowStopGuiding, AllowParkMount, AllowCloseDome, AllowWarmCamera, AllowSafeShutdown }.Count(b => b);
-                var alerts = GuidingAlertArcsec > 0 ? $"guiding alert at {GuidingAlertArcsec:0.0#}″" : "guiding alert against tonight's normal";
-                return $"{allowed} of 6 remote actions allowed · plans from the app {OnOff(AllowPlansFromApp)} · {alerts}";
+                var alerts = GuidingAlertArcsec > 0 ? $"Guiding alert at {GuidingAlertArcsec:0.0#}″." : "Guiding alert against tonight's normal.";
+                return $"{service.RemoteSummary} {alerts}";
             }
         }
 

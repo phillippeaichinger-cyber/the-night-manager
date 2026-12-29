@@ -70,9 +70,11 @@ public class LocalLinkServerTests {
         public (string FrameId, byte[] Jpeg)? LatestPreview() => ("f1", [0xFF, 0xD8, 0xFF]);
         public byte[]? Crop(string frameId, double x, double y) => frameId == "f1" && x is >= 0 and <= 1 ? [1, 2, 3] : null;
         public List<string?> BestAsked { get; } = [];
+        /// <summary>A reply too big for the socket's buffers, for the phone that stops reading.</summary>
+        public byte[]? BigBest { get; init; }
         public (string FrameId, byte[] Jpeg)? BestSubFull(string? night) {
             BestAsked.Add(night);
-            return night is null or "2026-11-07" ? ("best1", [0xFF, 0xD8, 0xFF, 0xE0]) : null;
+            return night is null or "2026-11-07" ? ("best1", BigBest ?? [0xFF, 0xD8, 0xFF, 0xE0]) : null;
         }
         public List<(string Type, IReadOnlyDictionary<string, string> Args)> Commands { get; } = [];
         public Task<(bool Ok, string Message)> Command(string type, IReadOnlyDictionary<string, string> args) {
@@ -84,9 +86,10 @@ public class LocalLinkServerTests {
     private static readonly byte[] Key = LocalLinkIdentity.CreateKey();
     private static readonly byte[] ControlKey = LocalLinkIdentity.CreateKey();
 
-    private static (LocalLinkServer Server, string Fingerprint) Start(Func<System.Net.IPAddress, System.Net.IPAddress, bool>? allows = null, Source? source = null) {
+    private static (LocalLinkServer Server, string Fingerprint) Start(Func<System.Net.IPAddress, System.Net.IPAddress, bool>? allows = null, Source? source = null,
+        LocalLinkLimits? limits = null, TimeProvider? time = null) {
         var cert = LocalLinkIdentity.CreateCertificate("test-pc");
-        var server = new LocalLinkServer(cert, Key, source ?? new Source(), allows ?? ((_, _) => true), controlKey: ControlKey);
+        var server = new LocalLinkServer(cert, Key, source ?? new Source(), allows ?? ((_, _) => true), controlKey: ControlKey, limits: limits, time: time);
         server.Start([System.Net.IPAddress.Loopback], 48950 + Random.Shared.Next(0, 1000));
         return (server, LocalLinkIdentity.Fingerprint(cert));
     }
@@ -192,5 +195,283 @@ public class LocalLinkServerTests {
         var buffer = new byte[256];
         var result = await socket.ReceiveAsync(buffer, CancellationToken.None);
         Assert.That(System.Text.Encoding.UTF8.GetString(buffer, 0, result.Count), Is.EqualTo("{\"t\":1}"));
+    }
+
+    // MARK: Limits: connections at once, the header deadline, failed signatures
+
+    /// <summary>A bare connection from one of this machine's loopback addresses (127.0.0.x), as another device would be.</summary>
+    private static async Task<System.Net.Sockets.TcpClient> Connect(int port, string from) {
+        var client = new System.Net.Sockets.TcpClient(new IPEndPoint(IPAddress.Parse(from), 0));
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        return client;
+    }
+
+    /// <summary>True when the server closed the connection within the time given; false when it is still held open.</summary>
+    private static async Task<bool> ClosedByServer(System.Net.Sockets.TcpClient client, int withinMs) {
+        for (var waited = 0; waited <= withinMs; waited += 20) {
+            try {
+                if (client.Client.Poll(0, System.Net.Sockets.SelectMode.SelectRead) && client.Client.Available == 0) return true;
+            } catch {
+                return true;
+            }
+            await Task.Delay(20);
+        }
+        return false;
+    }
+
+    /// <summary>A phone at a given loopback address.</summary>
+    private static HttpClient PhoneAt(string from, string fingerprint) => new(new SocketsHttpHandler {
+        SslOptions = new System.Net.Security.SslClientAuthenticationOptions {
+            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && LocalLinkIdentity.Fingerprint(new System.Security.Cryptography.X509Certificates.X509Certificate2(cert)) == fingerprint,
+        },
+        ConnectCallback = async (context, token) => {
+            var socket = new System.Net.Sockets.Socket(System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(IPAddress.Parse(from), 0));
+            await socket.ConnectAsync(context.DnsEndPoint.Host, context.DnsEndPoint.Port, token);
+            return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+        },
+    });
+
+    private static async Task<int?> Status(HttpClient phone, HttpRequestMessage request) {
+        try {
+            using var response = await phone.SendAsync(request);
+            return (int)response.StatusCode;
+        } catch (HttpRequestException) {
+            return null; // closed before an answer
+        }
+    }
+
+    [Test]
+    public async Task HandlesAtMostFourConnectionsFromOneAddressAndSixteenInAll() {
+        var (server, _) = Start();
+        using var _s = server;
+        var held = new List<System.Net.Sockets.TcpClient>();
+        try {
+            // Four from one address are taken (they sit in the TLS handshake); the fifth is closed as it arrives.
+            for (var i = 0; i < 4; i++) held.Add(await Connect(server.Port, "127.0.0.11"));
+            Assert.That(await ClosedByServer(held[3], 200), Is.False);
+            using (var fifth = await Connect(server.Port, "127.0.0.11")) {
+                Assert.That(await ClosedByServer(fifth, 2000), Is.True, "the fifth from one address");
+            }
+            // Other addresses are still served, up to sixteen in all.
+            foreach (var from in new[] { "127.0.0.12", "127.0.0.13", "127.0.0.14" }) {
+                for (var i = 0; i < 4; i++) held.Add(await Connect(server.Port, from));
+            }
+            Assert.That(await ClosedByServer(held[^1], 200), Is.False, "the sixteenth is taken");
+            using (var seventeenth = await Connect(server.Port, "127.0.0.15")) {
+                Assert.That(await ClosedByServer(seventeenth, 2000), Is.True, "the seventeenth");
+            }
+            // A place given back is free again.
+            held[^1].Dispose();
+            held.RemoveAt(held.Count - 1);
+            System.Net.Sockets.TcpClient? again = null;
+            for (var i = 0; i < 100 && again is null; i++) {
+                await Task.Delay(20);
+                var attempt = await Connect(server.Port, "127.0.0.15");
+                if (await ClosedByServer(attempt, 100)) attempt.Dispose(); else again = attempt;
+            }
+            Assert.That(again, Is.Not.Null, "a new connection is taken once one has gone");
+            held.Add(again!);
+        } finally {
+            foreach (var client in held) client.Dispose();
+        }
+    }
+
+    [Test]
+    public async Task ARequestHeaderThatTricklesInIsCutAtTheDeadline() {
+        var (server, _) = Start(limits: new LocalLinkLimits { HeaderTimeout = TimeSpan.FromMilliseconds(400) });
+        using var _s = server;
+        using var client = await Connect(server.Port, "127.0.0.1");
+        using var ssl = new System.Net.Security.SslStream(client.GetStream(), false, (_, _, _, _) => true);
+        await ssl.AuthenticateAsClientAsync("test-pc");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var closed = Task.Run(async () => {
+            try { return await ssl.ReadAsync(new byte[16]) == 0; } catch { return true; }
+        });
+        // One byte every 100 ms: each read succeeds, so only a deadline for the whole header ends it.
+        foreach (var b in "GET /v1/hello HTTP/1.1\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"u8.ToArray()) {
+            if (closed.IsCompleted) break;
+            try { await ssl.WriteAsync(new[] { b }); } catch { break; }
+            await Task.Delay(100);
+        }
+        Assert.That(await Task.WhenAny(closed, Task.Delay(5000)), Is.SameAs(closed), "the connection is closed");
+        Assert.That(clock.ElapsedMilliseconds, Is.InRange(300, 3000));
+        Assert.That(new LocalLinkLimits().HeaderTimeout, Is.EqualTo(TimeSpan.FromSeconds(5)));
+    }
+
+    [Test]
+    public async Task FiveWrongSignaturesBlockThatAddressForFiveMinutes_OthersAreStillServed() {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var (server, fingerprint) = Start(time: time);
+        using var _s = server;
+        using var bad = PhoneAt("127.0.0.21", fingerprint);
+        using var good = PhoneAt("127.0.0.22", fingerprint);
+
+        for (var i = 0; i < 5; i++) {
+            Assert.That(await Status(bad, Signed(server.Port, "/v1/hello", key: LocalLinkIdentity.CreateKey())), Is.EqualTo(401), $"failure {i + 1}");
+        }
+        // The sixth is closed before the TLS handshake, right signature or not; another phone is still answered.
+        Assert.That(await Status(bad, Signed(server.Port, "/v1/hello", key: LocalLinkIdentity.CreateKey())), Is.Null);
+        Assert.That(await Status(bad, Signed(server.Port, "/v1/hello")), Is.Null);
+        Assert.That(await Status(good, Signed(server.Port, "/v1/hello")), Is.EqualTo(200));
+
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+        Assert.That(await Status(bad, Signed(server.Port, "/v1/hello")), Is.Null, "still blocked");
+        time.Advance(TimeSpan.FromSeconds(2));
+        Assert.That(await Status(bad, Signed(server.Port, "/v1/hello")), Is.EqualTo(200), "the block has run out");
+    }
+
+    [Test]
+    public async Task ManyWrongSignaturesOverallCloseTheLinkToEveryoneForAMinute() {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var (server, fingerprint) = Start(time: time, limits: new LocalLinkLimits { GlobalFailures = 6, FailuresPerAddress = 100 });
+        using var _s = server;
+        using var first = PhoneAt("127.0.0.31", fingerprint);
+        using var second = PhoneAt("127.0.0.32", fingerprint);
+        using var good = PhoneAt("127.0.0.33", fingerprint);
+
+        for (var i = 0; i < 6; i++) {
+            Assert.That(await Status(i % 2 == 0 ? first : second, Signed(server.Port, "/v1/hello", key: LocalLinkIdentity.CreateKey())), Is.EqualTo(401));
+        }
+        Assert.That(await Status(good, Signed(server.Port, "/v1/hello")), Is.Null, "paused for everyone");
+        time.Advance(TimeSpan.FromSeconds(61));
+        Assert.That(await Status(good, Signed(server.Port, "/v1/hello")), Is.EqualTo(200));
+    }
+
+    [Test]
+    public async Task APhoneThatStopsReadingAReplyLosesItsPlace() {
+        // One place only, and a reply far bigger than the socket buffers: the phone asks, then reads nothing.
+        var source = new Source { BigBest = new byte[48 * 1024 * 1024] };
+        var (server, fingerprint) = Start(source: source, limits: new LocalLinkLimits { MaxConnections = 1, MaxPerAddress = 1, WriteTimeout = TimeSpan.FromMilliseconds(400) });
+        using var _ = server;
+        using var stalled = new System.Net.Sockets.TcpClient();
+        await stalled.ConnectAsync(System.Net.IPAddress.Loopback, server.Port);
+        using var tls = new System.Net.Security.SslStream(stalled.GetStream(), false, (_, _, _, _) => true);
+        await tls.AuthenticateAsClientAsync("test-pc");
+        var when = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var ask = $"GET /v1/best HTTP/1.1\r\nHost: x\r\nAuthorization: NM-Local ts={when},sig={LocalLinkServer.Sign(Key, when, "GET", "/v1/best")}\r\n\r\n";
+        await tls.WriteAsync(System.Text.Encoding.ASCII.GetBytes(ask));
+        await tls.FlushAsync();
+
+        // While it holds the only place nobody else gets in; after the write deadline the place is free again.
+        using var phone = Phone(fingerprint);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        HttpResponseMessage? answer = null;
+        while (answer is null && DateTime.UtcNow < deadline) {
+            await Task.Delay(200);
+            try {
+                answer = await phone.SendAsync(Signed(server.Port, "/v1/hello"));
+            } catch (HttpRequestException) {
+                // still held
+            }
+        }
+        Assert.That(answer?.StatusCode, Is.EqualTo(System.Net.HttpStatusCode.OK));
+    }
+}
+
+public class LocalLinkGateTests {
+    private static readonly IPAddress A = IPAddress.Parse("192.168.1.10"), B = IPAddress.Parse("192.168.1.11");
+
+    private static (LocalLinkGate Gate, Microsoft.Extensions.Time.Testing.FakeTimeProvider Time) Create(LocalLinkLimits? limits = null) {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(new DateTimeOffset(2026, 12, 28, 22, 0, 0, TimeSpan.Zero));
+        return (new LocalLinkGate(limits ?? new LocalLinkLimits(), time), time);
+    }
+
+    [Test]
+    public void TheDefaultsAreTheOnesPromised() {
+        var limits = new LocalLinkLimits();
+        Assert.That((limits.MaxConnections, limits.MaxPerAddress), Is.EqualTo((16, 4)));
+        Assert.That((limits.FailuresPerAddress, limits.FailureWindow, limits.BlockFor), Is.EqualTo((5, TimeSpan.FromSeconds(60), TimeSpan.FromMinutes(5))));
+        Assert.That((limits.GlobalFailures, limits.GlobalWindow, limits.PauseFor), Is.EqualTo((30, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60))));
+    }
+
+    [Test]
+    public void PlacesAreCountedPerAddressAndInAll_AndGivenBack() {
+        var (gate, _) = Create();
+        for (var i = 0; i < 4; i++) Assert.That(gate.TryEnter(A), Is.True);
+        Assert.That(gate.TryEnter(A), Is.False, "fifth from one address");
+        Assert.That(gate.TryEnter(IPAddress.Parse("::ffff:192.168.1.10")), Is.False, "the same address, written the IPv6 way");
+        foreach (var other in new[] { "192.168.1.11", "192.168.1.12", "192.168.1.13" }) {
+            for (var i = 0; i < 4; i++) Assert.That(gate.TryEnter(IPAddress.Parse(other)), Is.True);
+        }
+        Assert.That(gate.Open, Is.EqualTo(16));
+        Assert.That(gate.TryEnter(IPAddress.Parse("192.168.1.14")), Is.False, "seventeenth");
+        gate.Leave(A);
+        Assert.That(gate.TryEnter(IPAddress.Parse("192.168.1.14")), Is.True);
+        // Leaving more often than entering can't free places that were never taken.
+        gate.Leave(IPAddress.Parse("192.168.1.99"));
+        Assert.That(gate.Open, Is.EqualTo(16));
+    }
+
+    [Test]
+    public void FailuresCountWithinAMinuteOnly() {
+        var (gate, time) = Create();
+        for (var i = 0; i < 4; i++) gate.AuthenticationFailed(A);
+        time.Advance(TimeSpan.FromSeconds(61));
+        gate.AuthenticationFailed(A); // the four are too old to count with this one
+        Assert.That(gate.TryEnter(A), Is.True);
+        for (var i = 0; i < 4; i++) gate.AuthenticationFailed(A);
+        Assert.That(gate.TryEnter(A), Is.False, "five within the minute");
+        Assert.That(gate.TryEnter(B), Is.True, "another address is not affected");
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.That(gate.TryEnter(A), Is.True, "the block ends");
+    }
+
+    [Test]
+    public void ThirtyFailuresInAMinutePauseEveryoneForAMinute() {
+        var (gate, time) = Create();
+        for (var i = 0; i < 29; i++) gate.AuthenticationFailed(IPAddress.Parse($"192.168.1.{100 + i}"));
+        Assert.That(gate.TryEnter(B), Is.True);
+        gate.AuthenticationFailed(IPAddress.Parse("192.168.1.200"));
+        Assert.That(gate.TryEnter(B), Is.False);
+        time.Advance(TimeSpan.FromSeconds(59));
+        Assert.That(gate.TryEnter(B), Is.False);
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.That(gate.TryEnter(B), Is.True);
+    }
+
+    [Test]
+    public void PhonesThatSignedCorrectlyBeforeCannotPauseTheLinkForEveryone() {
+        // Ten of the observatory's own phones, each with an old key after the key changed: 40 failures in a minute.
+        var (gate, time) = Create();
+        var phones = Enumerable.Range(0, 10).Select(i => IPAddress.Parse($"192.168.1.{50 + i}")).ToList();
+        foreach (var phone in phones) gate.Authenticated(phone);
+        time.Advance(TimeSpan.FromHours(1));
+        for (var round = 0; round < 4; round++) {
+            foreach (var phone in phones) gate.AuthenticationFailed(phone);
+        }
+        Assert.That(gate.TryEnter(B), Is.True, "the link stays open to everyone else");
+        gate.Leave(B);
+
+        // Each of them is still blocked by its own count.
+        gate.AuthenticationFailed(phones[0]);
+        Assert.That(gate.TryEnter(phones[0]), Is.False);
+    }
+
+    [Test]
+    public void AnAddressIsOnlyKnownForAWhile_AndStrangersStillPauseTheLink() {
+        var (gate, time) = Create(new LocalLinkLimits { GlobalFailures = 3, FailuresPerAddress = 100 });
+        gate.Authenticated(A);
+        // Known: its failures do not count toward the pause.
+        for (var i = 0; i < 5; i++) gate.AuthenticationFailed(A);
+        Assert.That(gate.TryEnter(B), Is.True);
+        gate.Leave(B);
+
+        // Twelve hours without a correct signature: it counts like any other address again.
+        time.Advance(TimeSpan.FromHours(12));
+        for (var i = 0; i < 3; i++) gate.AuthenticationFailed(A);
+        Assert.That(gate.TryEnter(B), Is.False);
+    }
+
+    [Test]
+    public void AKnownPhonesFailuresDoNotHelpStrangersReachThePause() {
+        var (gate, _) = Create(new LocalLinkLimits { GlobalFailures = 4, FailuresPerAddress = 100 });
+        gate.Authenticated(A);
+        for (var i = 0; i < 10; i++) gate.AuthenticationFailed(A);
+        for (var i = 0; i < 3; i++) gate.AuthenticationFailed(IPAddress.Parse($"192.168.1.{100 + i}"));
+        Assert.That(gate.TryEnter(B), Is.True, "three strangers' failures: one short of the pause");
+        gate.Leave(B);
+        gate.AuthenticationFailed(IPAddress.Parse("192.168.1.103"));
+        Assert.That(gate.TryEnter(B), Is.False);
     }
 }

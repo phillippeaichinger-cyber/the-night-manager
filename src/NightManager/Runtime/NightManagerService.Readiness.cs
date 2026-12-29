@@ -181,7 +181,7 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>The app's readout-mode preferences for this setup (args broadband, narrowband: mode names; empty clears).</summary>
-        private string SetReadoutModes(RemoteCommand command) {
+        private async Task<string> SetReadoutModesAsync(RemoteCommand command) {
             var modes = lastSnapshot?.Camera?.ReadoutModes;
             string Pick(string key) {
                 var name = command.Args is { } args && args.TryGetValue(key, out var v) ? v?.Trim() : null;
@@ -193,7 +193,7 @@ namespace NightManager.Plugin.Runtime {
             }
             var broadband = Pick("broadband");
             var narrowband = Pick("narrowband");
-            ApplySettingsAsync(Settings with { BroadbandReadoutMode = broadband, NarrowbandReadoutMode = narrowband }).GetAwaiter().GetResult();
+            await ApplySettingsAsync(Settings with { BroadbandReadoutMode = broadband, NarrowbandReadoutMode = narrowband }).ConfigureAwait(false);
             PushSnapshot();
             var parts = new[] { broadband is null ? null : $"broadband {broadband}", narrowband is null ? null : $"narrowband {narrowband}" }.Where(p => p is not null).ToList();
             return parts.Count == 0 ? "Readout preferences cleared." : $"Readout preferences saved: {string.Join(", ", parts)}. The readiness check compares them with NINA's mode.";

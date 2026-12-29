@@ -27,6 +27,7 @@ namespace NightManager.Plugin.Runtime {
         /// <paramref name="wait"/> (and until <paramref name="token"/> is cancelled); default when it never got its turn.
         /// </summary>
         private T RunHeavy<T>(Func<T> work, TimeSpan wait, CancellationToken token = default) {
+            // Only ever called inside a Task.Run (target signal, dual band): the gate is waited for on a pool thread, never NINA's UI thread.
             if (!heavyAnalysis.Wait(wait, token)) {
                 NinaLog.Instance.Debug("A frame measurement was skipped: the last one was still running.");
                 return default;
@@ -75,6 +76,7 @@ namespace NightManager.Plugin.Runtime {
                 return item;
             }
             try {
+                // Bounded wait on a pool thread (the frame's own Task.Run from OnImageSaved), never NINA's UI thread.
                 var measured = inFlight.Measuring.Wait(TimeSpan.FromSeconds(5)) ? inFlight.Measuring.Result : null;
                 return FrameSnrInputs.WithTarget(item, measured, inFlight.Osc);
             } catch (Exception ex) {

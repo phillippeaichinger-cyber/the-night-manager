@@ -8,6 +8,7 @@ using NINA.Sequencer.Conditions;
 using NINA.Sequencer.Container;
 using NINA.Sequencer.SequenceItem;
 using NINA.Sequencer.Trigger;
+using NINA.Sequencer.Validations;
 using System.ComponentModel.Composition;
 
 namespace NightManager.Plugin.Sequencer {
@@ -23,6 +24,11 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "ExclamationCircledSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class FailuresToPhoneTrigger : SequenceTrigger {
+        /// <summary>Tells the plugin which sequence this sits in, so an idle sequence's root can be found (public API).</summary>
+        public override void AfterParentChanged() {
+            base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent);
+        }
         private bool notify = true;
         private string level = "auto";
         private string ignore = string.Empty;
@@ -77,8 +83,32 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Category", "The Night Manager")]
     [ExportMetadata("Icon", "PauseSVG")]
     [JsonObject(MemberSerialization.OptIn)]
-    public class PauseFromPhoneTrigger : SequenceTrigger {
+    public class PauseFromPhoneTrigger : SequenceTrigger, IValidatable {
         private int maxWaitMinutes;
+
+        // The phone's Pause/Finish is refused unless its tick is on: say so here instead of waiting for nothing.
+        private IList<string> issues = new List<string>();
+
+        public IList<string> Issues {
+            get => issues;
+            set {
+                issues = value;
+                RaisePropertyChanged();
+            }
+        }
+
+        public bool Validate() {
+            var off = NightManagerRuntime.Current is { IsPaired: true } runtime ? runtime.PhoneControlIssue : null;
+            Issues = off is null ? new List<string>() : new List<string> { off };
+            // An issue to read, not a reason to refuse (the same as the phone instructions).
+            return true;
+        }
+
+        public override void AfterParentChanged() {
+            base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent);
+            Validate();
+        }
 
         [ImportingConstructor]
         public PauseFromPhoneTrigger() {
@@ -118,6 +148,11 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "HFRHistorySVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class ProgressToPhoneTrigger : SequenceTrigger {
+        /// <summary>Tells the plugin which sequence this sits in, so an idle sequence's root can be found (public API).</summary>
+        public override void AfterParentChanged() {
+            base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent);
+        }
         private int everySubs = 10;
         private int everyMinutes;
         private string message = "{target}: {accepted}/{subs} subs, {usable} usable, HFR {hfr}";
@@ -178,7 +213,31 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Category", "The Night Manager")]
     [ExportMetadata("Icon", "LoopSVG")]
     [JsonObject(MemberSerialization.OptIn)]
-    public class LoopUntilFinishedFromPhoneCondition : SequenceCondition {
+    public class LoopUntilFinishedFromPhoneCondition : SequenceCondition, IValidatable {
+        // The phone's Pause/Finish is refused unless its tick is on: say so here instead of waiting for nothing.
+        private IList<string> issues = new List<string>();
+
+        public IList<string> Issues {
+            get => issues;
+            set {
+                issues = value;
+                RaisePropertyChanged();
+            }
+        }
+
+        public bool Validate() {
+            var off = NightManagerRuntime.Current is { IsPaired: true } runtime ? runtime.PhoneControlIssue : null;
+            Issues = off is null ? new List<string>() : new List<string> { off };
+            // An issue to read, not a reason to refuse (the same as the phone instructions).
+            return true;
+        }
+
+        public override void AfterParentChanged() {
+            base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent);
+            Validate();
+        }
+
         [ImportingConstructor]
         public LoopUntilFinishedFromPhoneCondition() {
         }

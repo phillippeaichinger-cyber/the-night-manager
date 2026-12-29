@@ -6,15 +6,16 @@ using System.Globalization;
 namespace NightManager.Plugin.Runtime {
 
     /// <summary>
-    /// NINA's status bar, mirrored to the app ("Idle", "Waiting for dark · 30:18", "Waiting until safe"). Read
-    /// every couple of seconds; a snapshot goes out only when the status actually changes, never because a
-    /// countdown ticked, since the app counts down from the end time on its own.
+    /// What NINA is doing, for the app ("Idle", "Waiting for dark" with its end time, the instruction that runs, the
+    /// job the phone asked for). Made from what NINA offers every plugin: the running instructions and their own
+    /// estimates. Looked at every couple of seconds; a snapshot goes out only when something actually changes, never
+    /// because a countdown ticked, since the app counts down from the end time on its own.
     /// </summary>
     public sealed partial class NightManagerService {
         private static readonly TimeSpan StatusPoll = TimeSpan.FromSeconds(2);
 
         private readonly StatusBar statusBar = new();
-        private StatusBarReader statusReader;
+        private DateTimeOffset? statusUntil;
         private Timer statusTimer;
         private IReadOnlyList<ActivityLine> statusLines = [];
         private string statusKey = "";
@@ -33,7 +34,6 @@ namespace NightManager.Plugin.Runtime {
         }
 
         private void StartStatusBar() {
-            statusReader = new StatusBarReader(applicationStatus);
             statusTimer = new Timer(_ => PollStatusBar(), null, StatusPoll, StatusPoll);
         }
 
@@ -50,11 +50,19 @@ namespace NightManager.Plugin.Runtime {
             try {
                 var now = DateTimeOffset.UtcNow;
                 bool jobRunning;
+                string job, jobStep;
                 lock (controlGate) {
                     jobRunning = controlJob is not null;
+                    job = jobRunning ? controlJobText : null;
+                    jobStep = jobRunning ? controlStepName : null;
                 }
-                // NINA's leftovers ("Connecting" for a connected device, last night's autofocus) aren't shown.
-                var lines = statusBar.Fresh(statusBar.Read(statusReader.Read(), now), now, sequenceState.Running, jobRunning, SequenceSource, SourceConnected);
+                var running = sequenceState.Running;
+                var items = running ? RunningItemsNow() : null;
+                var waiting = running ? SequenceReader.Waiting(items, now) : null;
+                statusUntil = waiting is null ? null : PublicActivity.Steady(statusUntil, waiting.Value.Until);
+                var lines = statusBar.Fresh(
+                    PublicActivity.Lines(SequenceSource, running, items?.Select(i => new RunningInstruction(i?.GetType().Name, i?.Name)), waiting?.Label, statusUntil, job, jobStep),
+                    now, running, jobRunning, SequenceSource, SourceConnected);
                 var key = Key(lines);
                 if (key == statusKey) {
                     return;
@@ -73,6 +81,19 @@ namespace NightManager.Plugin.Runtime {
                 NinaLog.Instance.Debug($"Status bar read failed: {ex.Message}");
             } finally {
                 Volatile.Write(ref statusPolling, 0);
+            }
+        }
+
+        /// <summary>The instructions running now (NINA's public list; the classic sequencer is read from its own root).</summary>
+        private IReadOnlyCollection<NINA.Sequencer.SequenceItem.ISequenceItem> RunningItemsNow() {
+            try {
+                if (!SequencerReady()) return null;
+                if (sequence.IsAdvancedSequenceRunning()) return sequence.GetAdvancedSequencerCurrentRunningItems();
+                var classic = ClassicRoot();
+                return IsClassicRunning(classic) ? SequenceReader.RunningItems(classic) : null;
+            } catch (Exception ex) {
+                NinaLog.Instance.Debug($"Running instructions not readable: {ex.Message}");
+                return null;
             }
         }
 

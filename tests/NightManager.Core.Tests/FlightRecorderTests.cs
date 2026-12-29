@@ -49,6 +49,50 @@ public class FlightRecorderTests {
         }
     }
 
+    // MARK: NINA log lines (the user's tick)
+
+    [Test]
+    public void WithTheLogTickOffNoNinaLogLineReachesARecording() {
+        var recorder = new FlightRecorder();
+        var at = T0;
+        recorder.AddLog(new RecorderLogLine { T = FlightRecorder.Ms(at), Level = "ERROR", Src = "A.cs", Msg = "kept while the tick is on" });
+        Assert.That(recorder.Checkpoint(at.AddSeconds(1), Context).Log, Has.Count.EqualTo(1));
+
+        // Unticked: what was held is forgotten, and later lines are not kept.
+        recorder.KeepNinaLog = false;
+        recorder.AddLog(new RecorderLogLine { T = FlightRecorder.Ms(at.AddSeconds(2)), Level = "WARNING", Src = "B.cs", Msg = "never kept" });
+        recorder.AddEvent(Ev(at.AddSeconds(3), EventKinds.Dithered, Severity.Info, "Dithered"));
+        var off = recorder.Checkpoint(at.AddSeconds(4), Context);
+        Assert.That(off.Log, Is.Empty);
+        Assert.That(off.Events, Is.Not.Empty, "the rest of the report still goes");
+        Assert.That(RecordingCodec.Encode(off).Length, Is.GreaterThan(0));
+
+        // Ticked again: lines from then on.
+        recorder.KeepNinaLog = true;
+        recorder.AddLog(new RecorderLogLine { T = FlightRecorder.Ms(at.AddSeconds(5)), Level = "ERROR", Src = "C.cs", Msg = "kept again" });
+        Assert.That(recorder.Checkpoint(at.AddSeconds(6), Context).Log.Select(l => l.Msg), Is.EqualTo(new[] { "kept again" }));
+    }
+
+    [Test]
+    public void ACrashReportFromACheckpointCarriesNoLogLinesWhenTheTickIsOff() {
+        var recorder = new FlightRecorder();
+        recorder.AddEvent(Ev(T0, EventKinds.Dithered, Severity.Info, "Dithered"));
+        recorder.AddLog(new RecorderLogLine { T = FlightRecorder.Ms(T0.AddSeconds(1)), Level = "ERROR", Src = "A.cs", Msg = "Unhandled exception in the camera driver" });
+        var checkpoint = recorder.Checkpoint(T0.AddSeconds(2), Context);
+        Assert.That(checkpoint.Log, Is.Not.Empty);
+
+        var crash = FlightRecorder.FromCrash(FlightRecorder.WithoutNinaLog(checkpoint), [], "crash1");
+        Assert.That(crash.Log, Is.Empty);
+        Assert.That(crash.Headline, Does.Not.Contain("exception"));
+        Assert.That(crash.Causes.Select(c => c.Text), Has.None.Contains("exception"));
+        Assert.That(crash.Events, Is.Not.Empty);
+    }
+
+    [Test]
+    public void TheLogLinesTickIsOnUnlessUnticked() {
+        Assert.That(new NightManager.Core.Settings.RigSettings().SendNinaLogLines, Is.True);
+    }
+
     // MARK: Ring
 
     [Test]
@@ -386,7 +430,7 @@ public class FlightRecorderTests {
         };
         var found = lines.Select(l => parser.Feed(l, zone)).Where(l => l is not null).Select(l => l!).ToList();
         Assert.That(found, Has.Count.EqualTo(2));
-        Assert.That(found[0].Msg, Is.EqualTo("Failed to migrate profile C:\\x.profile due to System.IO.IOException: The file is in use"));
+        Assert.That(found[0].Msg, Is.EqualTo("Failed to migrate profile x.profile due to System.IO.IOException: The file is in use"));
         Assert.That(found[0].Src, Is.EqualTo("ProfileService.cs"));
         Assert.That(found[0].T, Is.EqualTo(new DateTimeOffset(2026, 10, 3, 19, 20, 23, 434, TimeSpan.Zero).ToUnixTimeMilliseconds() + 0));
         Assert.That(found[1].Level, Is.EqualTo("WARNING"));

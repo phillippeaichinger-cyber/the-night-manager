@@ -117,10 +117,24 @@ public sealed class SyncthingClient : ISyncthingApi, IDisposable {
     private static long Long(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
 
-    /// <summary>The API key from Syncthing's own config on this PC (%LOCALAPPDATA%\Syncthing\config.xml).</summary>
-    public static string? ReadLocalApiKey() {
-        foreach (var dir in new[] { Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData }) {
-            var path = Path.Combine(Environment.GetFolderPath(dir), "Syncthing", "config.xml");
+    /// <summary>
+    /// The key to use: the one stored in the plugin's settings, or null. Nothing is read from disk here; Syncthing's
+    /// own file is only ever read when the user presses the button in the options (<see cref="ReadLocalApiKey"/>).
+    /// </summary>
+    public static string? StoredKey(Settings.SyncthingSettings options) => string.IsNullOrWhiteSpace(options.ApiKey) ? null : options.ApiKey.Trim();
+
+    /// <summary>What the phone and NINA are told while there is no key.</summary>
+    public const string KeyNeeded = "Syncthing key needed: in NINA → Options → Plugins → The Night Manager, press \"Read the key from Syncthing on this PC\" or paste the key.";
+
+    /// <summary>
+    /// The API key from Syncthing's own config on this PC (%LOCALAPPDATA%\Syncthing\config.xml). Only for the options
+    /// button "Read the key from Syncthing on this PC": never called by itself.
+    /// </summary>
+    /// <param name="folders">Where to look (tests); the two Windows application-data folders by default.</param>
+    public static string? ReadLocalApiKey(IEnumerable<string>? folders = null) {
+        folders ??= new[] { Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData }.Select(Environment.GetFolderPath);
+        foreach (var folder in folders) {
+            var path = Path.Combine(folder, "Syncthing", "config.xml");
             if (!File.Exists(path)) {
                 continue;
             }

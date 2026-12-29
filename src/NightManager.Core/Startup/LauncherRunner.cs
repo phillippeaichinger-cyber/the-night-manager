@@ -93,6 +93,8 @@ public sealed class LauncherRunner {
             SequenceStartAllowed = input.Inventory.SequenceStartAllowed.ToHashSet(StringComparer.OrdinalIgnoreCase),
             Resume = resume,
             DefaultDelaySeconds = input.Settings.DelaySeconds,
+            // The plan names a sequence by its code (or, saved by an older version, a full path): only this PC's own list counts.
+            ResolveSequence = named => SequenceCodes.Resolve(input.Inventory.Sequences, named),
             // Loop progress kept across a restart is part of the owner's plan (the flags the plugin last saved).
             RestoreFirst = input.DataRoot is not { } data || !Plans.PlanFeatures.Load(Path.Combine(data, Plans.PlanFeatures.FileName)).Has(Plans.PlanFeatures.SequenceReset)
                 ? (_, _) => false
@@ -157,7 +159,7 @@ public sealed class LauncherRunner {
     /// </summary>
     private async Task<(LauncherPlanResponse? Plan, PlanFailure Failure)> FetchPlanAsync(Inputs input, CancellationToken token) {
         var deadline = host.Now + input.NetworkWait;
-        var body = NmJson.Serialize(new { phase = "booted", inventory = input.Inventory, launcherVersion = version });
+        var body = NmJson.Serialize(new { phase = "booted", inventory = input.Inventory.ForUpload(), launcherVersion = version });
         var wait = TimeSpan.FromSeconds(5);
         while (true) {
             var key = credential();

@@ -253,6 +253,7 @@ namespace NightManager.Plugin.Options {
             var steps = LaunchPlanner.Plan(new LaunchPlanner.Context {
                 Plan = CurrentPlan(),
                 Profiles = inventory.Profiles,
+                ResolveSequence = named => SequenceCodes.Resolve(inventory.Sequences, named),
                 SequenceStartAllowed = inventory.SequenceStartAllowed.ToHashSet(StringComparer.OrdinalIgnoreCase),
             });
             if (steps.Count == 0) {

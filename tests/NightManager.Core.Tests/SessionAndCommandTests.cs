@@ -297,6 +297,105 @@ public class CommandProcessorTests {
         Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Executed));
     }
 
+    // MARK: Remote actions are opt-in: the gate follows the rig's ticks
+
+    private CommandProcessor ForRig(Func<Settings.RigSettings> rig) => new(executor, () => rig().EffectiveAllowedCommands(), null, time) {
+        PhoneControl = (command, _) => Task.FromResult("handled " + command.Type),
+    };
+
+    private async Task<CommandResultItem> Send(CommandProcessor processor, string type) =>
+        (await processor.ProcessAsync([Command(type, Guid.NewGuid().ToString("N"))], CancellationToken.None)).Single();
+
+    [Test]
+    public async Task ANewRig_RefusesAbort_PauseResumeFinishAnswers_AndPlans() {
+        var processor = ForRig(() => new Settings.RigSettings());
+
+        foreach (var type in new[] { CommandTypes.AbortSequence }.Concat(CommandTypes.PhoneControl).Concat(CommandTypes.Plans)) {
+            var result = await Send(processor, type);
+            Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Rejected), type);
+            Assert.That(result.Message, Does.Contain("disabled on the observatory PC"), type);
+        }
+        Assert.That(executor.Calls, Is.Empty);
+    }
+
+    [Test]
+    public async Task PauseResumeFinishAndAnswers_FollowTheirOneTick() {
+        var rig = new Settings.RigSettings();
+        var processor = ForRig(() => rig);
+
+        Assert.That((await Send(processor, CommandTypes.Pause)).Outcome, Is.EqualTo(CommandOutcomes.Rejected));
+
+        rig = rig with { AllowPhoneControl = true };
+        foreach (var type in CommandTypes.PhoneControl) {
+            var result = await Send(processor, type);
+            Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Executed), type);
+            Assert.That(result.Message, Is.EqualTo("handled " + type));
+        }
+        // That tick allows nothing else.
+        Assert.That((await Send(processor, CommandTypes.AbortSequence)).Outcome, Is.EqualTo(CommandOutcomes.Rejected));
+        Assert.That((await Send(processor, CommandTypes.LoadSequence)).Outcome, Is.EqualTo(CommandOutcomes.Rejected));
+    }
+
+    [Test]
+    public async Task PlanCommands_FollowAllowPlansFromApp() {
+        var rig = new Settings.RigSettings();
+        var processor = ForRig(() => rig);
+
+        foreach (var type in CommandTypes.Plans) {
+            Assert.That((await Send(processor, type)).Outcome, Is.EqualTo(CommandOutcomes.Rejected), type);
+        }
+
+        rig = rig with { AllowPlansFromApp = true };
+        foreach (var type in CommandTypes.Plans) {
+            Assert.That((await Send(processor, type)).Outcome, Is.EqualTo(CommandOutcomes.Executed), type);
+        }
+        Assert.That((await Send(processor, CommandTypes.Pause)).Outcome, Is.EqualTo(CommandOutcomes.Rejected));
+    }
+
+    [Test]
+    public async Task ReadsAndThePluginsOwnSettings_NeedNoTick() {
+        var processor = ForRig(() => new Settings.RigSettings());
+        var noTick = new[] {
+            CommandTypes.Ping, CommandTypes.CheckReadiness, CommandTypes.AdviseExposure, CommandTypes.AdviseFocus, CommandTypes.BestSubFull, CommandTypes.ZoomTiles,
+            CommandTypes.ImportHistory, CommandTypes.SetFilterBandwidths, CommandTypes.SetReadoutModes, CommandTypes.SetGradingLimits, CommandTypes.OpticsChanged,
+            CommandTypes.RestartNina,
+        };
+
+        foreach (var type in noTick) {
+            Assert.That((await Send(processor, type)).Outcome, Is.EqualTo(CommandOutcomes.Executed), type);
+        }
+        // Exactly these and the Syncthing commands (which Syncthing's own switch decides): nothing that acts on NINA.
+        Assert.That(CommandProcessor.AlwaysAllowed, Is.EquivalentTo(noTick.Concat(CommandTypes.Sync)));
+        Assert.That(CommandProcessor.AlwaysAllowed.Intersect(CommandTypes.PhoneControl.Concat(CommandTypes.Plans)), Is.Empty);
+        Assert.That(CommandProcessor.DefaultAllowed, Is.EquivalentTo(new[] { CommandTypes.Ping }));
+    }
+
+    [Test]
+    public void TheListSentToTheServer_HoldsWhatMayReallyBeAsked() {
+        // The service sends AlwaysAllowed plus the rig's effective list.
+        static HashSet<string> Sent(Settings.RigSettings rig) => CommandProcessor.AlwaysAllowed.Concat(rig.EffectiveAllowedCommands()).ToHashSet();
+
+        var fresh = Sent(new Settings.RigSettings());
+        Assert.That(fresh.Intersect(CommandTypes.PhoneControl.Concat(CommandTypes.Plans).Append(CommandTypes.AbortSequence)), Is.Empty);
+
+        var ticked = Sent(new Settings.RigSettings { AllowPhoneControl = true, AllowedCommands = [CommandTypes.Ping, CommandTypes.AbortSequence] });
+        Assert.That(ticked, Is.SupersetOf(CommandTypes.PhoneControl).And.Contain(CommandTypes.AbortSequence));
+        Assert.That(ticked.Intersect(CommandTypes.Plans), Is.Empty);
+        Assert.That(Sent(new Settings.RigSettings { AllowPlansFromApp = true }), Is.SupersetOf(CommandTypes.Plans));
+        // Only known command types ever go out.
+        Assert.That(ticked.Except(CommandTypes.All), Is.Empty);
+    }
+
+    [Test]
+    public void ParkingTheDome_FollowsTheRoofRule() {
+        // Parking a dome closes the shutter on some drivers, so the hands-on dome.park asks the same question.
+        Assert.That(RoofGuard.DomeParkRefusal(RoofGuard.ConfirmedParked(true, true)), Is.Null);
+        foreach (var (connected, atPark) in new (bool?, bool?)[] { (true, false), (true, null), (false, true), (null, true), (null, null) }) {
+            Assert.That(RoofGuard.DomeParkRefusal(RoofGuard.ConfirmedParked(connected, atPark)), Is.EqualTo(RoofGuard.DomeParkRefusedMessage), $"{connected} {atPark}");
+        }
+        Assert.That(RoofGuard.DomeParkRefusedMessage, Does.Contain("Park the mount first"));
+    }
+
     [Test]
     public async Task ExpiredCommand_IsNeverExecuted() {
         var command = Command(CommandTypes.AbortSequence);
@@ -489,6 +588,131 @@ public class CommandProcessorTests {
     }
 
     [Test]
+    public async Task SafeShutdown_ParksThenClosesTheRoof_WhenTheMountConfirmsPark() {
+        allowed.Add(CommandTypes.SafeShutdown);
+
+        var result = (await Create().ProcessAsync([Command(CommandTypes.SafeShutdown)], CancellationToken.None)).Single();
+
+        Assert.That(executor.Calls, Is.EqualTo(new[] { "abort", "stopGuiding", "park", "closeDome", "warm" }));
+        Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Executed));
+    }
+
+    [Test]
+    public async Task SafeShutdown_NeverClosesTheRoof_WhenTheParkFails_ButStillWarmsTheCamera() {
+        allowed.Add(CommandTypes.SafeShutdown);
+        executor.Failing.Add("park");
+
+        var result = (await Create().ProcessAsync([Command(CommandTypes.SafeShutdown)], CancellationToken.None)).Single();
+
+        Assert.That(executor.Calls, Is.EqualTo(new[] { "abort", "stopGuiding", "park", "warm" }));
+        Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Failed));
+        Assert.That(result.Message, Does.Contain("Done: abort sequence, stop guiding, warm camera")
+            .And.Contain("park mount (Mount did not respond)").And.Contain(RoofGuard.ShutdownStepNotAttempted));
+    }
+
+    [Test]
+    public async Task SafeShutdown_NeverClosesTheRoof_WhenTheParkAnswersButTheMountIsNotAtPark() {
+        allowed.Add(CommandTypes.SafeShutdown);
+        executor.ParkConfirms = false;
+
+        var result = (await Create().ProcessAsync([Command(CommandTypes.SafeShutdown)], CancellationToken.None)).Single();
+
+        Assert.That(executor.Calls, Is.EqualTo(new[] { "abort", "stopGuiding", "park", "warm" }));
+        Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Failed));
+        Assert.That(result.Message, Does.Contain("Failed: close dome (not attempted: mount not confirmed parked)"));
+    }
+
+    [Test]
+    public async Task SafeShutdown_NeverClosesTheRoof_WhenNoMountIsConnected() {
+        allowed.Add(CommandTypes.SafeShutdown);
+        executor.MountConnected = false;
+        executor.MountAtPark = true; // a stale reading must not count
+        executor.Unavailable.Add(CommandTypes.ParkMount);
+
+        var result = (await Create().ProcessAsync([Command(CommandTypes.SafeShutdown)], CancellationToken.None)).Single();
+
+        Assert.That(executor.Calls, Is.EqualTo(new[] { "abort", "stopGuiding", "warm" }));
+        Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Failed));
+        Assert.That(result.Message, Does.Contain(RoofGuard.ShutdownStepNotAttempted));
+    }
+
+    [Test]
+    public async Task SafeShutdown_WithNoDome_DoesNotComplainAboutTheRoof() {
+        allowed.Add(CommandTypes.SafeShutdown);
+        executor.Unavailable.Add(CommandTypes.CloseDome);
+        executor.ParkConfirms = false;
+
+        var result = (await Create().ProcessAsync([Command(CommandTypes.SafeShutdown)], CancellationToken.None)).Single();
+
+        Assert.That(result.Outcome, Is.EqualTo(CommandOutcomes.Executed));
+        Assert.That(result.Message, Does.Not.Contain("close dome"));
+    }
+
+    [Test]
+    public async Task CloseDome_IsRefused_UnlessTheMountIsConnectedAndConfirmedParked() {
+        allowed.Add(CommandTypes.CloseDome);
+
+        var unparked = (await Create().ProcessAsync([Command(CommandTypes.CloseDome, "c1")], CancellationToken.None)).Single();
+        executor.MountAtPark = true;
+        executor.MountConnected = false;
+        var disconnected = (await Create().ProcessAsync([Command(CommandTypes.CloseDome, "c2")], CancellationToken.None)).Single();
+
+        Assert.That(executor.Calls, Is.Empty);
+        Assert.That(unparked.Outcome, Is.EqualTo(CommandOutcomes.Failed));
+        Assert.That(unparked.Message, Is.EqualTo(RoofGuard.RefusedMessage));
+        Assert.That(disconnected.Outcome, Is.EqualTo(CommandOutcomes.Failed));
+        Assert.That(disconnected.Message, Is.EqualTo(RoofGuard.RefusedMessage));
+
+        executor.MountConnected = true;
+        var parked = (await Create().ProcessAsync([Command(CommandTypes.CloseDome, "c3")], CancellationToken.None)).Single();
+
+        Assert.That(executor.Calls, Is.EqualTo(new[] { "closeDome" }));
+        Assert.That(parked.Outcome, Is.EqualTo(CommandOutcomes.Executed));
+    }
+
+    [Test]
+    public void RoofGuard_AllowsOnlyAConnectedMountThatSaysItIsParked() {
+        Assert.That(RoofGuard.ConfirmedParked(true, true), Is.True);
+        foreach (var (connected, atPark) in new (bool?, bool?)[] { (true, false), (true, null), (false, true), (null, true), (null, null), (false, false) }) {
+            Assert.That(RoofGuard.ConfirmedParked(connected, atPark), Is.False, $"{connected} {atPark}");
+        }
+
+        // The hands-on dome.close asks the same question and gets the same answer.
+        Assert.That(RoofGuard.Refusal(true), Is.Null);
+        Assert.That(RoofGuard.Refusal(false), Is.EqualTo("The mount isn't confirmed parked, so the roof was not closed. Park it first."));
+        Assert.That(() => RoofGuard.EnsureMayClose(false), Throws.InvalidOperationException.With.Message.EqualTo(RoofGuard.RefusedMessage));
+        Assert.That(() => RoofGuard.EnsureMayClose(true), Throws.Nothing);
+    }
+
+    [Test]
+    public async Task WaitForPark_ReturnsAsSoonAsTheMountShowsParked_AndGivesUpAfterTheLimit() {
+        var pauses = new List<TimeSpan>();
+        Task Pause(TimeSpan t, CancellationToken _) { pauses.Add(t); return Task.CompletedTask; }
+
+        // Parked on the third reading: two pauses, no more.
+        var readings = 0;
+        Assert.That(await RoofGuard.WaitForParkAsync(() => ++readings >= 3, CancellationToken.None, delay: Pause), Is.True);
+        Assert.That(pauses, Has.Count.EqualTo(2));
+
+        // Already parked: no pause at all.
+        pauses.Clear();
+        Assert.That(await RoofGuard.WaitForParkAsync(() => true, CancellationToken.None, delay: Pause), Is.True);
+        Assert.That(pauses, Is.Empty);
+
+        // Never parked: about ten seconds of pauses, then no.
+        pauses.Clear();
+        readings = 0;
+        Assert.That(await RoofGuard.WaitForParkAsync(() => { readings++; return false; }, CancellationToken.None, delay: Pause), Is.False);
+        Assert.That(TimeSpan.FromTicks(pauses.Sum(p => p.Ticks)), Is.EqualTo(RoofGuard.ParkConfirmTimeout));
+        Assert.That(readings, Is.EqualTo(pauses.Count + 1)); // one last look when the time is up
+
+        // Cancelling (NINA closing) stops the wait.
+        using var closing = new CancellationTokenSource();
+        closing.Cancel();
+        Assert.That(async () => await RoofGuard.WaitForParkAsync(() => false, closing.Token), Throws.InstanceOf<OperationCanceledException>());
+    }
+
+    [Test]
     public async Task UnavailableEquipment_FailsWithClearMessage() {
         allowed.Add(CommandTypes.CloseDome);
         executor.Unavailable.Add(CommandTypes.CloseDome);
@@ -515,10 +739,15 @@ public class CommandProcessorTests {
 
         public Task ParkMountAsync(CancellationToken token) {
             if (OnPark is null) {
-                return Run("park");
+                var park = Run("park");
+                if (park.IsCompletedSuccessfully && ParkConfirms) {
+                    MountAtPark = true;
+                }
+                return park;
             }
 
             Calls.Add("park");
+            MountAtPark = ParkConfirms;
             OnPark();
             token.ThrowIfCancellationRequested();
             return Task.CompletedTask;
@@ -541,6 +770,16 @@ public class CommandProcessorTests {
         public Task WarmCameraAsync(CancellationToken token) => Run("warm");
 
         public bool IsAvailable(string commandType) => !Unavailable.Contains(commandType);
+
+        /// <summary>The mount as it reads: connected, and at park. A park that works leaves it parked unless <see cref="ParkConfirms"/> is off.</summary>
+        public bool MountConnected { get; set; } = true;
+
+        public bool MountAtPark { get; set; }
+
+        /// <summary>Off: the park command answers, but the mount never shows as parked.</summary>
+        public bool ParkConfirms { get; set; } = true;
+
+        public bool MountConfirmedParked() => RoofGuard.ConfirmedParked(MountConnected, MountAtPark);
 
         private Task Run(string name) {
             Calls.Add(name);
@@ -628,6 +867,8 @@ public class SetupRoleTests {
         public Task WarmCameraAsync(CancellationToken token) => Add("warm");
 
         public bool IsAvailable(string commandType) => true;
+
+        public bool MountConfirmedParked() => true;
 
         private Task Add(string name) {
             Calls.Add(name);

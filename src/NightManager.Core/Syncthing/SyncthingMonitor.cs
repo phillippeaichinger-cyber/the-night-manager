@@ -94,7 +94,7 @@ public sealed class SyncthingMonitor {
             var now = time.GetUtcNow();
             var client = api();
             if (client is null) {
-                MarkUnreachable(now, "No Syncthing API key: open Syncthing → Actions → Settings → GUI and paste the key into NINA.", events, options);
+                MarkUnreachable(now, SyncthingClient.KeyNeeded, events, options);
                 return events;
             }
             try {
@@ -307,6 +307,7 @@ public sealed class SyncthingMonitor {
     }
 
     private void MarkUnreachable(DateTimeOffset now, string error, List<EventItem> events, SyncthingSettings options) {
+        error = Privacy.PathScrubber.Scrub(error) ?? ""; // it goes to the app in the snapshot
         unreachableSince ??= now;
         State = new SyncthingState { Status = SyncthingStatus.Unreachable, Error = error, Version = version, Window = options.Window, ControlAllowed = options.AllowRemoteControl };
         lastTotals = null;

@@ -16,7 +16,9 @@ namespace NightManager.Plugin.Runtime {
     /// <summary>
     /// The local Wi-Fi link (docs/LOCAL-LINK.md): phones on this PC's home network get live data, sub previews and
     /// zoom crops straight from here; everyone else (collaborators away from home, the owner on mobile data) keeps
-    /// using the server. Off for remote observatories (PC-wide option) and never reachable over a VPN.
+    /// using the server. Off until its tick is on in the options (PC-wide), and then only while this PC is paired and
+    /// is not a remote observatory; never reachable over a VPN. Nothing listens, and no key or certificate is made,
+    /// before that. While it is off the server is told nothing about it: no keys, no addresses, no network cards.
     /// </summary>
     public sealed partial class NightManagerService {
         private const int LocalFramesKept = 2;
@@ -47,14 +49,64 @@ namespace NightManager.Plugin.Runtime {
 
         /// <summary>For the options page: what the local link is doing.</summary>
         public string LocalLinkStatus =>
-            Installation.RemoteObservatory ? "Link off: everything goes through the server."
+            Installation.LocalLinkEnabled != true ? "Link off: nothing listens on this PC."
+            : Installation.RemoteObservatory ? "Link off (remote site): everything goes through the server."
+            : !IsPaired ? "Link off until this PC is paired with the app."
             : localLink is null ? "Link off: no home network found."
             : $"Link on (port {localLink.Port}), {localLink.LiveClients} watching.";
 
         private string LocalLinkPath => Path.Combine(RootDirectory, "local-link.bin");
 
+        /// <summary>What <see cref="StartLocalLink"/> last decided, so a change (paired, unpaired, a tick) is noticed.</summary>
+        private bool localLinkWanted;
+
+        private bool LocalLinkWanted() => Installation?.LocalLinkWanted(IsPaired, Settings?.Enabled == true) == true;
+
+        /// <summary>
+        /// A PC whose settings come from before the tick existed: decided once and saved. Paired and not a remote site
+        /// means the link was running, so it stays on; otherwise it is off like a new installation.
+        /// </summary>
+        private void DecideLocalLinkOnce() {
+            if (Installation is not { LocalLinkEnabled: null }) {
+                return;
+            }
+            try {
+                var decided = InstallationSettings.Load(InstallationSettingsPath).WithLocalLinkDecided(IsPaired).Normalized();
+                decided.Save(InstallationSettingsPath);
+                Installation = decided;
+                NinaLog.Instance.Info($"Local link: {(decided.LocalLinkEnabled == true ? "kept on for this PC (it was in use before the tick existed)" : "off until ticked in the options")}.");
+            } catch (Exception ex) {
+                // Not saved: off for now, decided again at the next start.
+                NinaLog.Instance.Warning($"Local link setting not saved: {ex.Message}");
+            }
+        }
+
+        /// <summary>Pairing, unpairing or a tick changed whether the link may run: stop or start it to match.</summary>
+        private void ReconcileLocalLink() {
+            if (!started || LocalLinkWanted() == localLinkWanted) {
+                return;
+            }
+            StopLocalLink();
+            StartLocalLink();
+            sync?.Wake(); // the server learns the link's details, or that there are none any more
+        }
+
+        /// <summary>PC-wide: the link's own tick.</summary>
+        public void SetLocalLinkEnabled(bool enabled) {
+            var current = InstallationSettings.Load(InstallationSettingsPath);
+            var merged = (current with { LocalLinkEnabled = enabled }).Normalized();
+            merged.Save(InstallationSettingsPath);
+            Installation = merged;
+            StopLocalLink();
+            StartLocalLink();
+            sync?.Wake();
+            StatusChanged?.Invoke(this, EventArgs.Empty);
+        }
+
         private void StartLocalLink() {
-            if (!Settings.Enabled || Installation.RemoteObservatory || localLink is not null) {
+            DecideLocalLinkOnce();
+            localLinkWanted = LocalLinkWanted();
+            if (!localLinkWanted || localLink is not null) {
                 return;
             }
             try {
@@ -144,7 +196,21 @@ namespace NightManager.Plugin.Runtime {
         /// <summary>
         /// The PC's physical network cards for a Night Manager Guard (it wakes this PC by MAC and pings it by address):
         /// up Ethernet and Wi-Fi adapters with a private IPv4 address, never VPNs; wired first.
+        /// Sent only when the owner ticked "Let an Observatory Guard wake this PC", or while the local link is on. The
+        /// plugin can't tell whether a Guard is linked (the server knows, the check-in reply doesn't say).
         /// </summary>
+        private PcNetworkInfo PcNetworkIfShared() => Installation?.SendsPcNetwork(localLinkWanted) == true ? PcNetwork() : null;
+
+        /// <summary>PC-wide: the Guard's tick.</summary>
+        public void SetGuardWakeEnabled(bool enabled) {
+            var current = InstallationSettings.Load(InstallationSettingsPath);
+            var merged = (current with { GuardWakeEnabled = enabled }).Normalized();
+            merged.Save(InstallationSettingsPath);
+            Installation = merged;
+            sync?.Wake();
+            StatusChanged?.Invoke(this, EventArgs.Empty);
+        }
+
         private static PcNetworkInfo PcNetwork() {
             try {
                 var cards = NetworkInterface.GetAllNetworkInterfaces()

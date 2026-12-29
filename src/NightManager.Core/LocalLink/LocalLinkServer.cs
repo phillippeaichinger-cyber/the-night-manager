@@ -56,8 +56,15 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
     private readonly ConcurrentDictionary<Guid, WebSocket> liveClients = new();
     private readonly CancellationTokenSource lifetime = new();
 
+    private readonly LocalLinkLimits limits;
+    private readonly LocalLinkGate gate;
+
     /// <param name="allows">Whether a request from the first address, arriving on the second, may be answered.</param>
-    public LocalLinkServer(X509Certificate2 certificate, byte[] key, ILocalLinkSource source, Func<IPAddress, IPAddress, bool> allows, INmLog? log = null, byte[]? controlKey = null) {
+    /// <param name="limits">Connection, header-time and failed-authentication limits (the defaults unless a test says otherwise).</param>
+    public LocalLinkServer(X509Certificate2 certificate, byte[] key, ILocalLinkSource source, Func<IPAddress, IPAddress, bool> allows, INmLog? log = null, byte[]? controlKey = null,
+        LocalLinkLimits? limits = null, TimeProvider? time = null) {
+        this.limits = limits ?? new LocalLinkLimits();
+        gate = new LocalLinkGate(this.limits, time ?? TimeProvider.System);
         this.certificate = certificate;
         this.key = key;
         this.controlKey = controlKey;
@@ -109,11 +116,24 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     await socket.SendAsync(bytes, WebSocketMessageType.Text, true, timeout.Token).ConfigureAwait(false);
                 } else {
-                    liveClients.TryRemove(id, out _);
+                    Drop(id, socket);
                 }
             } catch {
-                liveClients.TryRemove(id, out _);
+                Drop(id, socket);
             }
+        }
+    }
+
+    /// <summary>
+    /// A live socket that failed a send or is no longer open: off the list and aborted, so its read ends and its
+    /// connection place is given back (DrainUntilClosed) instead of being held until the phone goes away.
+    /// </summary>
+    private void Drop(Guid id, WebSocket socket) {
+        liveClients.TryRemove(id, out _);
+        try {
+            socket.Abort();
+        } catch {
+            // already gone
         }
     }
 
@@ -125,37 +145,60 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
             } catch {
                 return;
             }
-            _ = Task.Run(() => Handle(client));
+            // Decided here, before any work is done for the connection: too many at once (in all, or from this
+            // address), an address blocked after failed signatures, or the pause after too many failures overall.
+            IPAddress? remote = null;
+            try {
+                remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            } catch {
+                // already gone
+            }
+            if (remote is null || !gate.TryEnter(remote)) {
+                client.Dispose();
+                continue;
+            }
+            var address = remote;
+            _ = Task.Run(() => Handle(client, address));
         }
     }
 
-    private async Task Handle(TcpClient client) {
+    private async Task Handle(TcpClient client, IPAddress remote) {
         var keepOpen = false;
         try {
-            var remote = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
             var local = (client.Client.LocalEndPoint as IPEndPoint)?.Address;
-            if (remote is null || local is null || !allows(remote, local)) {
+            if (local is null || !allows(remote, local)) {
                 return; // not our network: drop without a word
             }
             client.ReceiveTimeout = 10_000;
             var ssl = new SslStream(client.GetStream(), false);
             using var handshake = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = certificate }, handshake.Token).ConfigureAwait(false);
-            var request = await ReadRequest(ssl).ConfigureAwait(false);
+            Request? request;
+            // One deadline for the whole request header, however slowly its bytes arrive.
+            using (var header = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)) {
+                header.CancelAfter(limits.HeaderTimeout);
+                request = await ReadRequest(ssl, header.Token).ConfigureAwait(false);
+            }
             if (request is null) return;
             if (!Authorised(request)) {
+                gate.AuthenticationFailed(remote);
                 await Respond(ssl, 401, "text/plain", "Unauthorised"u8.ToArray()).ConfigureAwait(false);
                 return;
             }
-            keepOpen = await Route(ssl, client, request).ConfigureAwait(false);
+            gate.Authenticated(remote);
+            keepOpen = await Route(ssl, client, request, remote).ConfigureAwait(false);
         } catch (Exception ex) {
             log?.Debug($"Local link request failed: {ex.Message}");
         } finally {
-            if (!keepOpen) client.Dispose();
+            // A live socket that stays open keeps its place until it closes (DrainUntilClosed).
+            if (!keepOpen) {
+                client.Dispose();
+                gate.Leave(remote);
+            }
         }
     }
 
-    private async Task<bool> Route(SslStream ssl, TcpClient client, Request request) {
+    private async Task<bool> Route(SslStream ssl, TcpClient client, Request request, IPAddress remote) {
         var path = request.Path;
         var query = request.Query;
         switch (request.Method, path) {
@@ -193,16 +236,20 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
                 }
                 var accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
                 var head = $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n";
-                await ssl.WriteAsync(Encoding.ASCII.GetBytes(head)).ConfigureAwait(false);
+                using (var upgrade = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token)) {
+                    upgrade.CancelAfter(limits.WriteTimeout);
+                    await ssl.WriteAsync(Encoding.ASCII.GetBytes(head), upgrade.Token).ConfigureAwait(false);
+                }
                 client.ReceiveTimeout = 0;
                 var socket = WebSocket.CreateFromStream(ssl, new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.FromSeconds(15) });
                 var id = Guid.NewGuid();
                 liveClients[id] = socket;
-                _ = Task.Run(() => DrainUntilClosed(id, socket, client));
+                _ = Task.Run(() => DrainUntilClosed(id, socket, client, remote));
                 return true;
             case ("GET", "/v1/command"):
                 // Signed twice: the link key (above) and the control key, which viewers never get.
                 if (!Controls(request, out var ts)) {
+                    gate.AuthenticationFailed(remote);
                     await Respond(ssl, 403, "application/json", Json(false, "Not allowed to control this observatory.")).ConfigureAwait(false);
                     return false;
                 }
@@ -218,7 +265,7 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
     }
 
     /// <summary>Phones don't send anything on the live socket; read until it closes, then forget it.</summary>
-    private async Task DrainUntilClosed(Guid id, WebSocket socket, TcpClient client) {
+    private async Task DrainUntilClosed(Guid id, WebSocket socket, TcpClient client, IPAddress remote) {
         var buffer = new byte[1024];
         try {
             while (socket.State == WebSocketState.Open && !lifetime.IsCancellationRequested) {
@@ -231,6 +278,7 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
             liveClients.TryRemove(id, out _);
             socket.Dispose();
             client.Dispose();
+            gate.Leave(remote);
         }
     }
 
@@ -267,11 +315,11 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
 
     private sealed record Request(string Method, string Target, string Path, Dictionary<string, string> Query, Dictionary<string, string> Headers);
 
-    private static async Task<Request?> ReadRequest(Stream stream) {
+    private static async Task<Request?> ReadRequest(Stream stream, CancellationToken deadline) {
         var buffer = new byte[MaxHeaderBytes];
         var length = 0;
         while (length < buffer.Length) {
-            var read = await stream.ReadAsync(buffer.AsMemory(length, 1)).ConfigureAwait(false);
+            var read = await stream.ReadAsync(buffer.AsMemory(length, 1), deadline).ConfigureAwait(false);
             if (read == 0) return null;
             length++;
             if (length >= 4 && buffer[length - 4] == '\r' && buffer[length - 3] == '\n' && buffer[length - 2] == '\r' && buffer[length - 1] == '\n') break;
@@ -289,14 +337,17 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
         return new Request(first[0].ToUpperInvariant(), target, path, query, headers);
     }
 
-    private static async Task Respond(Stream stream, int status, string contentType, byte[] body, params (string Name, string Value)[] extra) {
+    /// <summary>The whole reply must be taken within <see cref="LocalLinkLimits.WriteTimeout"/>: a phone that stops reading loses its place.</summary>
+    private async Task Respond(Stream stream, int status, string contentType, byte[] body, params (string Name, string Value)[] extra) {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        deadline.CancelAfter(limits.WriteTimeout);
         var reason = status switch { 200 => "OK", 401 => "Unauthorized", 404 => "Not Found", 503 => "Service Unavailable", _ => "Error" };
         var head = new StringBuilder($"HTTP/1.1 {status} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nCache-Control: no-store\r\nConnection: close\r\n");
         foreach (var (name, value) in extra) head.Append($"{name}: {value}\r\n");
         head.Append("\r\n");
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(head.ToString())).ConfigureAwait(false);
-        await stream.WriteAsync(body).ConfigureAwait(false);
-        await stream.FlushAsync().ConfigureAwait(false);
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(head.ToString()), deadline.Token).ConfigureAwait(false);
+        await stream.WriteAsync(body, deadline.Token).ConfigureAwait(false);
+        await stream.FlushAsync(deadline.Token).ConfigureAwait(false);
     }
 
     public void Dispose() {
@@ -304,6 +355,134 @@ public sealed class LocalLinkServer : IDisposable, Live.ILiveSink {
         foreach (var l in listeners) l.Stop();
         foreach (var socket in liveClients.Values) socket.Dispose();
         liveClients.Clear();
+    }
+}
+
+/// <summary>The link's limits. The defaults are the ones in use; tests shorten them.</summary>
+public sealed record LocalLinkLimits {
+    /// <summary>Connections being handled at once (live sockets included); more are closed as they arrive.</summary>
+    public int MaxConnections { get; init; } = 16;
+    /// <summary>The same, from one address.</summary>
+    public int MaxPerAddress { get; init; } = 4;
+    /// <summary>All of a request's header must arrive within this, from the end of the TLS handshake.</summary>
+    public TimeSpan HeaderTimeout { get; init; } = TimeSpan.FromSeconds(5);
+    /// <summary>This many requests with a wrong signature from one address within <see cref="FailureWindow"/> block it for <see cref="BlockFor"/>.</summary>
+    public int FailuresPerAddress { get; init; } = 5;
+    public TimeSpan FailureWindow { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeSpan BlockFor { get; init; } = TimeSpan.FromMinutes(5);
+    /// <summary>This many from all addresses within <see cref="GlobalWindow"/> close the link to everyone for <see cref="PauseFor"/>.</summary>
+    public int GlobalFailures { get; init; } = 30;
+    public TimeSpan GlobalWindow { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeSpan PauseFor { get; init; } = TimeSpan.FromSeconds(60);
+    /// <summary>
+    /// An address that signed a request correctly within this time is a phone of the observatory: its later failures
+    /// (an old key after the key changed, a wrong clock, a command sent twice) can block that address, but do not
+    /// count toward closing the link to everyone.
+    /// </summary>
+    public TimeSpan KnownFor { get; init; } = TimeSpan.FromHours(12);
+    /// <summary>A reply must be taken by the phone within this; a phone that stops reading loses its place.</summary>
+    public TimeSpan WriteTimeout { get; init; } = TimeSpan.FromSeconds(15);
+}
+
+/// <summary>
+/// Who may be served right now: counts the connections being handled and the failed signatures, and refuses a new
+/// connection as it arrives (before the TLS handshake) when a limit is reached. Thread-safe.
+/// </summary>
+public sealed class LocalLinkGate {
+    private readonly LocalLinkLimits limits;
+    private readonly TimeProvider time;
+    private readonly object gate = new();
+    private readonly Dictionary<IPAddress, int> open = [];
+    private readonly Dictionary<IPAddress, Queue<DateTimeOffset>> failures = [];
+    private readonly Dictionary<IPAddress, DateTimeOffset> blockedUntil = [];
+    private readonly Queue<DateTimeOffset> allFailures = new();
+    private readonly Dictionary<IPAddress, DateTimeOffset> knownSince = [];
+    private DateTimeOffset pausedUntil = DateTimeOffset.MinValue;
+    private int total;
+
+    public LocalLinkGate(LocalLinkLimits limits, TimeProvider? time = null) {
+        this.limits = limits;
+        this.time = time ?? TimeProvider.System;
+    }
+
+    /// <summary>Connections being handled now.</summary>
+    public int Open { get { lock (gate) return total; } }
+
+    private static IPAddress Plain(IPAddress address) => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+
+    /// <summary>Takes a place for a new connection from this address; false when it must be closed straight away.</summary>
+    public bool TryEnter(IPAddress remote) {
+        remote = Plain(remote);
+        var now = time.GetUtcNow();
+        lock (gate) {
+            if (now < pausedUntil) return false;
+            if (blockedUntil.TryGetValue(remote, out var until)) {
+                if (now < until) return false;
+                blockedUntil.Remove(remote);
+            }
+            var mine = open.GetValueOrDefault(remote);
+            if (total >= limits.MaxConnections || mine >= limits.MaxPerAddress) return false;
+            open[remote] = mine + 1;
+            total++;
+            return true;
+        }
+    }
+
+    /// <summary>Gives the place back (once per successful <see cref="TryEnter"/>).</summary>
+    public void Leave(IPAddress remote) {
+        remote = Plain(remote);
+        lock (gate) {
+            if (!open.TryGetValue(remote, out var mine)) return;
+            if (mine <= 1) open.Remove(remote); else open[remote] = mine - 1;
+            total = Math.Max(0, total - 1);
+        }
+    }
+
+    /// <summary>A request from this address was signed correctly with the link key.</summary>
+    public void Authenticated(IPAddress remote) {
+        remote = Plain(remote);
+        var now = time.GetUtcNow();
+        lock (gate) {
+            knownSince[remote] = now;
+            if (knownSince.Count > 256) {
+                foreach (var old in knownSince.Where(k => now - k.Value >= limits.KnownFor).Select(k => k.Key).ToList()) knownSince.Remove(old);
+                // Still full of recent ones: the oldest go.
+                foreach (var old in knownSince.OrderBy(k => k.Value).Take(Math.Max(0, knownSince.Count - 256)).Select(k => k.Key).ToList()) knownSince.Remove(old);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A request from this address had a wrong or missing signature. It always counts toward that address's own
+    /// block. It counts toward the pause for everyone only from an address that has not signed correctly lately:
+    /// a few of the observatory's own phones with an old key or a wrong clock must not close the link to the rest.
+    /// </summary>
+    public void AuthenticationFailed(IPAddress remote) {
+        remote = Plain(remote);
+        var now = time.GetUtcNow();
+        lock (gate) {
+            if (!failures.TryGetValue(remote, out var mine)) failures[remote] = mine = new Queue<DateTimeOffset>();
+            mine.Enqueue(now);
+            while (mine.Count > 0 && now - mine.Peek() >= limits.FailureWindow) mine.Dequeue();
+            if (mine.Count >= limits.FailuresPerAddress) {
+                blockedUntil[remote] = now + limits.BlockFor;
+                failures.Remove(remote);
+            }
+            var known = knownSince.TryGetValue(remote, out var since) && now - since < limits.KnownFor;
+            if (!known) allFailures.Enqueue(now);
+            while (allFailures.Count > 0 && now - allFailures.Peek() >= limits.GlobalWindow) allFailures.Dequeue();
+            if (allFailures.Count >= limits.GlobalFailures) {
+                pausedUntil = now + limits.PauseFor;
+                allFailures.Clear();
+            }
+            // Addresses that failed once long ago, and blocks that have run out, are forgotten (the table stays small).
+            if (failures.Count > 256) {
+                foreach (var old in failures.Where(f => f.Value.Count == 0 || now - f.Value.Last() >= limits.FailureWindow).Select(f => f.Key).ToList()) failures.Remove(old);
+            }
+            if (blockedUntil.Count > 256) {
+                foreach (var old in blockedUntil.Where(b => now >= b.Value).Select(b => b.Key).ToList()) blockedUntil.Remove(old);
+            }
+        }
     }
 }
 

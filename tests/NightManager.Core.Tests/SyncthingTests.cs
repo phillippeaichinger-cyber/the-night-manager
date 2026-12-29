@@ -78,7 +78,7 @@ public class SyncthingMonitorTests {
         SyncWindow window, string localStart, ISyncthingApi? apiOverride = null) {
         var api = new FakeSyncthing();
         var time = new FakeTimeProvider(DateTimeOffset.Parse(localStart + "Z"));
-        var settings = new SyncthingSettings { Enabled = true, Window = window };
+        var settings = new SyncthingSettings { Enabled = true, AllowRemoteControl = true, Window = window };
         var path = Path.Combine(Path.GetTempPath(), "nm-st-" + Guid.NewGuid().ToString("N") + ".json");
         var monitor = new SyncthingMonitor(() => apiOverride ?? api, () => settings, s => settings = s, path, time, zone: () => TimeZoneInfo.Utc);
         return (monitor, api, time, () => settings);
@@ -233,6 +233,50 @@ public class SyncthingMonitorTests {
 }
 
 public class SyncthingClientTests {
+    [Test]
+    public void TheKeyIsOnlyEverTheOneInThePluginsSettings() {
+        // Syncthing's own file is there with a key in it…
+        var folder = Path.Combine(Path.GetTempPath(), "nm-st-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(folder, "Syncthing"));
+        try {
+            File.WriteAllText(Path.Combine(folder, "Syncthing", "config.xml"), "<configuration><gui><apikey> key-from-syncthing </apikey></gui></configuration>");
+
+            // …and with no key stored the plugin has none: nothing is looked up (StoredKey takes only the settings).
+            Assert.That(SyncthingClient.StoredKey(new SyncthingSettings { Enabled = true }), Is.Null);
+            Assert.That(SyncthingClient.StoredKey(new SyncthingSettings { Enabled = true, ApiKey = "   " }), Is.Null);
+            Assert.That(SyncthingClient.StoredKey(new SyncthingSettings { ApiKey = " pasted-key " }), Is.EqualTo("pasted-key"));
+
+            // The options button is what reads the file, and what it finds is then stored like a pasted key.
+            Assert.That(SyncthingClient.ReadLocalApiKey([Path.Combine(folder, "missing"), folder]), Is.EqualTo("key-from-syncthing"));
+            Assert.That(SyncthingClient.ReadLocalApiKey([Path.Combine(folder, "missing")]), Is.Null);
+        } finally {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task WithNoKey_TheMonitorSaysAKeyIsNeeded_AndAsksSyncthingNothing() {
+        var asked = 0;
+        var path = Path.Combine(Path.GetTempPath(), "nm-st-" + Guid.NewGuid().ToString("N") + ".json");
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 28, 22, 0, 0, TimeSpan.Zero));
+        var monitor = new SyncthingMonitor(() => { asked++; return null; }, () => new SyncthingSettings { Enabled = true }, _ => { }, path, time);
+
+        var first = await monitor.PollAsync(CancellationToken.None);
+        Assert.That(monitor.State!.Status, Is.EqualTo(SyncthingStatus.Unreachable));
+        Assert.That(monitor.State.Error, Is.EqualTo(SyncthingClient.KeyNeeded).And.StartWith("Syncthing key needed"));
+        Assert.That(first, Is.Empty, "no alert straight away");
+
+        // Said once as an alert, however long it stays like that.
+        var alerts = new List<EventItem>();
+        for (var i = 0; i < 6; i++) {
+            time.Advance(TimeSpan.FromMinutes(10));
+            alerts.AddRange(await monitor.PollAsync(CancellationToken.None));
+        }
+        Assert.That(alerts, Has.Count.EqualTo(1));
+        Assert.That(alerts[0].Message, Is.EqualTo(SyncthingClient.KeyNeeded));
+        Assert.That(asked, Is.EqualTo(7), "the monitor only asked for a client; with no key there is none to call");
+    }
+
     private sealed class Canned(Dictionary<string, string> responses) : HttpMessageHandler {
         public List<(string Method, string Path, string? Body, string? Key)> Requests = [];
 

@@ -17,6 +17,11 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "FlagFinishSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class EndSessionInstruction : SequenceItem {
+        /// <summary>Tells the plugin which sequence this sits in, so an idle sequence's root can be found (public API).</summary>
+        public override void AfterParentChanged() {
+            base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent);
+        }
         [ImportingConstructor]
         public EndSessionInstruction() {
         }
@@ -49,6 +54,11 @@ namespace NightManager.Plugin.Sequencer {
     [ExportMetadata("Icon", "PowerSVG")]
     [JsonObject(MemberSerialization.OptIn)]
     public class NightEndingInstruction : SequenceItem {
+        /// <summary>Tells the plugin which sequence this sits in, so an idle sequence's root can be found (public API).</summary>
+        public override void AfterParentChanged() {
+            base.AfterParentChanged();
+            SequencerAccess.NoteOwnItemParent(Parent);
+        }
         private string message = string.Empty;
 
         [ImportingConstructor]

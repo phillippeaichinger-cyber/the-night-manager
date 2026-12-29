@@ -116,7 +116,9 @@ namespace NightManager.Plugin.Runtime {
             try {
                 var imaging = sequenceState.Running;
                 recorder.GuideUnit = collector.GuideSteps.PixelScale > 0 ? "arcsec" : "px";
-                if (ninaLog is not null && now >= nextLogRead) {
+                // The user's tick: unticked, NINA's log isn't read for the recorder and the lines held are forgotten.
+                recorder.KeepNinaLog = Settings?.SendNinaLogLines != false;
+                if (ninaLog is not null && recorder.KeepNinaLog && now >= nextLogRead) {
                     nextLogRead = now + (imaging || recorder.IsArmed ? LogEveryImaging : LogEveryIdle);
                     foreach (var line in ninaLog.ReadNew(now)) {
                         recorder.AddLog(line);
@@ -177,8 +179,9 @@ namespace NightManager.Plugin.Runtime {
                 // NINA's last words: the previous run's log, after the checkpoint.
                 var since = DateTimeOffset.FromUnixTimeMilliseconds(leftover.To).UtcDateTime - TimeSpan.FromMinutes(2);
                 var previous = NinaLogTail.FindPrevious(NinaLogDirectory, Environment.ProcessId, since);
-                var late = previous is null ? [] : NinaLogTail.ReadEnd(previous, 256 * 1024);
-                var crash = FlightRecorder.FromCrash(leftover, late, Guid.NewGuid().ToString("N"));
+                var withLog = Settings?.SendNinaLogLines != false;
+                var late = previous is null || !withLog ? [] : NinaLogTail.ReadEnd(previous, 256 * 1024);
+                var crash = FlightRecorder.FromCrash(withLog ? leftover : FlightRecorder.WithoutNinaLog(leftover), late, Guid.NewGuid().ToString("N"));
                 SendRecording(crash, slot);
             } catch (Exception ex) {
                 NinaLog.Instance.Warning($"Crash recording not sent: {ex.Message}");

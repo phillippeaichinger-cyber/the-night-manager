@@ -49,7 +49,7 @@ namespace NightManager.Plugin.Runtime {
             Progress = ProgressInfo(),
         };
 
-        private string StartSequenceFromPhone(string file) {
+        private async Task<string> StartSequenceFromPhoneAsync(string file) {
             if (!Settings.AllowStartFromApp) {
                 throw new InvalidOperationException("Starting the sequence from the app is off in NINA (Options → Plugins → The Night Manager → Allow starting the sequence from the app).");
             }
@@ -68,7 +68,7 @@ namespace NightManager.Plugin.Runtime {
             }
             var path = SequenceFiles.Resolve(SequenceFolder(), file);
             var name = Path.GetFileNameWithoutExtension(path);
-            var message = trees.LoadFileAndStart(path, name);
+            var message = await trees.LoadFileAndStartAsync(path, name).ConfigureAwait(false);
             phoneLoaded = (name, SafeSavePath());
             RefreshSequenceState();
             return message;

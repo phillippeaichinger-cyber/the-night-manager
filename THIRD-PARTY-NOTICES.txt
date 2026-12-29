@@ -1,18 +1,27 @@
-The Night Manager plugin includes the following third-party components, used unmodified and loaded dynamically:
+The Night Manager plugin includes the following third-party components, used unmodified and loaded dynamically.
+The full licence texts are in the "licenses" folder next to this file:
+  licenses/LGPL-2.1.txt    GNU Lesser General Public License, version 2.1
+  licenses/LGPL-3.0.txt    GNU Lesser General Public License, version 3
+  licenses/GPL-3.0.txt     GNU General Public License, version 3 (the LGPL v3 is written as additions to it)
+  licenses/MIT-dotnet.txt  The MIT License, as it comes with Microsoft's .NET libraries
 
 LibVLC 3.0.21 (libvlc.dll, libvlccore.dll and the modules under libvlc/win-x64/plugins)
   Copyright (C) VideoLAN and the VLC authors. Licensed under the GNU Lesser General Public License v2.1 or later.
   Source: https://code.videolan.org/videolan/vlc   License: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
-  The bundled modules include FFmpeg (libavcodec/libswscale, LGPL v2.1 or later) and live555 (LGPL v3).
+  Licence text: licenses/LGPL-2.1.txt
+  The bundled modules include FFmpeg (libavcodec/libswscale, LGPL v2.1 or later: licenses/LGPL-2.1.txt;
+  source https://ffmpeg.org) and live555 (LGPL v3: licenses/LGPL-3.0.txt with licenses/GPL-3.0.txt;
+  source http://www.live555.com/liveMedia/).
   Only the modules needed to read one frame from an RTSP camera are shipped; you may replace them with any
   compatible LibVLC 3.0.x build of your own.
 
 LibVLCSharp 3.9.1 (LibVLCSharp.dll)
   Copyright (C) VideoLAN and the LibVLCSharp authors. Licensed under the GNU Lesser General Public License v2.1.
-  Source: https://code.videolan.org/videolan/LibVLCSharp
+  Source: https://code.videolan.org/videolan/LibVLCSharp   Licence text: licenses/LGPL-2.1.txt
 
 System.Management 8.0.0 (Launcher/System.Management.dll) and System.CodeDom 8.0.0 (Launcher/System.CodeDom.dll)
   NuGet packages from Microsoft's .NET libraries, shipped next to the optional Startup helper
   (Launcher/NightManager.Launcher.exe), which uses System.Management; System.CodeDom is a dependency of it.
   Copyright (c) .NET Foundation and Contributors; (c) Microsoft Corporation. Licensed under the MIT License.
   Source: https://github.com/dotnet/runtime   License: https://licenses.nuget.org/MIT
+  Licence text: licenses/MIT-dotnet.txt

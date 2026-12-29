@@ -56,6 +56,7 @@ namespace NightManager.Plugin.Runtime {
                 return null;
             }
             try {
+                // Bounded wait on a pool thread (the frame's own Task.Run from OnImageSaved), never NINA's UI thread.
                 if (!inFlight.Measuring.Wait(TimeSpan.FromSeconds(5))) return new MeasuredShape(null, inFlight.Scale, null, null);
                 var (shape, stars) = inFlight.Measuring.Result;
                 FieldFluxResult field = null;

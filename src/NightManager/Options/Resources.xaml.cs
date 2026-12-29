@@ -10,5 +10,12 @@ namespace NightManager.Plugin.Options {
             this[new Plugin().Name + "_Options"] = this["OptionsTemplate"];
             Remove("OptionsTemplate");
         }
+
+        /// <summary>The options page is on screen: the one-time notice in its Remote actions card has been shown.</summary>
+        private void OptionsPageLoaded(object sender, RoutedEventArgs e) {
+            if (sender is FrameworkElement { IsVisible: true, DataContext: OptionsViewModel options }) {
+                options.PageOpened();
+            }
+        }
     }
 }

@@ -10,7 +10,7 @@ public delegate Task<GrabResult> LocalCameraSource(CameraSettings camera, Cancel
 
 public sealed record GrabResult(byte[]? Image, string? Error) {
     public static GrabResult Ok(byte[] image) => new(image, null);
-    public static GrabResult Fail(string error) => new(null, error);
+    public static GrabResult Fail(string error) => new(null, Privacy.PathScrubber.Scrub(error)!); // shown in the app: no folders or user name
     public bool IsSuccess => Image is { Length: > 0 };
 }
 

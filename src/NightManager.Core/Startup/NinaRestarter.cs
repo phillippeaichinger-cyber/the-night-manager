@@ -132,7 +132,7 @@ public sealed class NinaRestarter {
                 SequenceProgressStore.WriteStartAfterRestore(rigDirectory,
                     new StartAfterRestore { SequencePath = resume.SequencePath!, At = host.Now, Resuming = true, RestartId = request.Id });
             } catch (Exception ex) {
-                resume = new(false, resume.SequencePath, $"The sequence is loaded but not started: the note for the plugin couldn't be written ({ex.Message}).");
+                resume = new(false, resume.SequencePath, $"The sequence is loaded but not started: the note for the plugin couldn't be written ({Privacy.PathScrubber.Scrub(ex.Message)}).");
             }
         }
 

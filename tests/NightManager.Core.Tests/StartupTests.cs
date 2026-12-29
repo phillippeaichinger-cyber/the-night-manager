@@ -282,6 +282,8 @@ public class LauncherRunnerTests {
         Settings = new LauncherSettings { Enabled = true && enabled },
         Inventory = new StartupInventory {
             Profiles = [Left, Right], NinaFound = true, NinaPath = @"C:\NINA\NINA.exe",
+            // A plan can only name a sequence this PC lists.
+            Sequences = [new SequenceFile { Path = Path.Combine(root, "loop.json"), Name = "loop" }],
             SequenceStartAllowed = [Left.Id, Right.Id],
         },
         OpenSessions = (IReadOnlySet<string>)(openSessions ?? new HashSet<string>()),

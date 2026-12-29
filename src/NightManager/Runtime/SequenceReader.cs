@@ -143,8 +143,8 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>What a running wait instruction is waiting for, in words, and roughly until when.</summary>
-        public static (string Label, DateTimeOffset? Until)? Waiting(IEnumerable<ISequenceItem> runningItems, DateTimeOffset now) {
-            foreach (var item in runningItems ?? []) {
+        public static (string Label, DateTimeOffset? Until)? Waiting(IEnumerable<ISequenceItem> items, DateTimeOffset now) {
+            foreach (var item in items ?? []) {
                 var label = item?.GetType().Name switch {
                     "WaitForTime" or "WaitUntil" => "Waiting for the start time",
                     "WaitForTimeSpan" => "Waiting",

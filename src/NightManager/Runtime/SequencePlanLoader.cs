@@ -16,25 +16,39 @@ using NINA.Sequencer.Trigger.Autofocus;
 using NINA.Sequencer.Trigger.Guider;
 using NINA.Sequencer.Utility;
 using System.IO;
-using System.Reflection;
 using System.Windows;
 
 namespace NightManager.Plugin.Runtime {
 
     /// <summary>
-    /// Turns a plan from the phone into real Advanced Sequencer targets, using NINA's own sequencer factory so the
-    /// result is exactly what dragging items in by hand would give. NINA doesn't hand the factory to plugins; like
-    /// the ninaAPI plugin, it's read from the sequencer screen (two private fields stable across NINA 3.x).
+    /// Turns a plan from the phone into real Advanced Sequencer targets. NINA's own instructions are made with their
+    /// public constructors, which works before any sequence has run; one that can't be made that way comes from
+    /// NINA's sequencer factory, which is known once a sequence has run in this session (<see cref="SequencerAccess"/>).
+    /// Public API only: no private fields are read.
     /// </summary>
     internal sealed class SequencePlanLoader {
         private readonly ISequenceMediator sequence;
         private readonly IProfileService profiles;
-        private ISequencerFactory factory;
+        private readonly SequencerAccess access;
+        private readonly Func<Type, object> direct;
 
-        public SequencePlanLoader(ISequenceMediator sequence, IProfileService profiles) {
+        /// <param name="direct">Makes one of NINA's own items with its public constructor, or returns null.</param>
+        public SequencePlanLoader(ISequenceMediator sequence, IProfileService profiles, SequencerAccess access, Func<Type, object> direct) {
             this.sequence = sequence;
             this.profiles = profiles;
+            this.access = access;
+            this.direct = direct;
         }
+
+        /// <summary>
+        /// A new item of one of NINA's own types: from NINA's factory when it is known (the item then has NINA's own
+        /// name, icon and category), else made directly (before any sequence has run this session), else null.
+        /// </summary>
+        internal T NewItem<T>() where T : class, ISequenceItem => access.Factory?.GetItem<T>() ?? direct(typeof(T)) as T;
+
+        private T NewTrigger<T>() where T : class, ISequenceTrigger => access.Factory?.GetTrigger<T>() ?? direct(typeof(T)) as T;
+
+        private T NewContainer<T>() where T : class, ISequenceContainer => access.Factory?.GetContainer<T>() ?? direct(typeof(T)) as T;
 
         public IReadOnlyList<string> Filters =>
             profiles.ActiveProfile?.FilterWheelSettings?.FilterWheelFilters?.Select(f => f.Name).Where(n => !string.IsNullOrWhiteSpace(n)).ToList() ?? [];
@@ -45,7 +59,7 @@ namespace NightManager.Plugin.Runtime {
         // MARK: Load
 
         /// <summary>Loads a plan; returns what happened, in words. Throws with a plain message when it can't.</summary>
-        public string Load(SequencePlan plan, string mode, bool start, bool startAllowed) {
+        public async Task<string> LoadAsync(SequencePlan plan, string mode, bool start, bool startAllowed) {
             var problems = plan.Problems(Filters);
             if (problems.Count > 0) {
                 throw new InvalidOperationException(string.Join(" ", problems.Take(4)));
@@ -64,28 +78,29 @@ namespace NightManager.Plugin.Runtime {
             }
 
             var names = string.Join(", ", plan.Targets.Select(t => t.Name));
-            return OnUi(() => {
-                var containers = plan.Targets.Select(t => BuildTarget(plan, t)).ToList();
-                switch (mode) {
-                    case LoadModes.Library:
-                        SaveToLibrary(containers);
-                        return $"Saved {Count(containers)} to NINA's Targets library: {names}.";
-                    case LoadModes.Next:
-                        InsertNext(containers);
-                        return $"Added {Count(containers)} to run next: {names}.";
-                    case LoadModes.Replace:
-                        var backup = Backup();
-                        ReplaceTargets(containers);
-                        StartIfAsked(start);
-                        return $"Replaced the sequence's targets with {names}. The previous sequence is saved as {Path.GetFileName(backup)}." + (start ? " Started." : "");
-                    default:
+            // The sequencer is touched on NINA's UI thread in short steps; saving a file is awaited in between, off it.
+            var containers = await OnUiAsync(() => plan.Targets.Select(t => BuildTarget(plan, t)).ToList()).ConfigureAwait(false);
+            switch (mode) {
+                case LoadModes.Library:
+                    await SaveToLibraryAsync(containers).ConfigureAwait(false);
+                    return $"Saved {Count(containers)} to NINA's Targets library: {names}.";
+                case LoadModes.Next:
+                    await OnUiAsync(() => { InsertNext(containers); return 0; }).ConfigureAwait(false);
+                    return $"Added {Count(containers)} to run next: {names}.";
+                case LoadModes.Replace:
+                    var backup = await BackupAsync().ConfigureAwait(false);
+                    await OnUiAsync(() => { ReplaceTargets(containers); StartIfAsked(start); return 0; }).ConfigureAwait(false);
+                    return $"Replaced the sequence's targets with {names}. The previous sequence is saved as {Path.GetFileName(backup)}." + (start ? " Started." : "");
+                default:
+                    await OnUiAsync(() => {
                         foreach (var container in containers) {
                             sequence.AddAdvancedTarget(container);
                         }
                         StartIfAsked(start);
-                        return $"Added {Count(containers)} to the end of the sequence: {names}." + (start ? " Started." : "");
-                }
-            });
+                        return 0;
+                    }).ConfigureAwait(false);
+                    return $"Added {Count(containers)} to the end of the sequence: {names}." + (start ? " Started." : "");
+            }
         }
 
         private static string Count(IReadOnlyCollection<IDeepSkyObjectContainer> c) => c.Count == 1 ? "1 target" : $"{c.Count} targets";
@@ -98,7 +113,6 @@ namespace NightManager.Plugin.Runtime {
         }
 
         private IDeepSkyObjectContainer BuildTarget(SequencePlan plan, PlanTarget target) {
-            var factory = Factory();
             IDeepSkyObjectContainer container = null;
             if (!string.IsNullOrWhiteSpace(plan.TargetTemplate)) {
                 var template = sequence.GetDeepSkyObjectContainerTemplates()
@@ -108,8 +122,8 @@ namespace NightManager.Plugin.Runtime {
             }
             var fromTemplate = container is not null;
             if (container is null) {
-                container = factory.GetContainer<DeepSkyObjectContainer>();
-                if (factory.GetItem<Center>() is { } center) {
+                container = NewContainer<DeepSkyObjectContainer>() ?? throw new InvalidOperationException(NightManager.Core.Sequencing.SequencerRoutes.FactoryNotYet);
+                if (NewItem<Center>() is { } center) {
                     container.Add(center);
                 }
             }
@@ -131,15 +145,15 @@ namespace NightManager.Plugin.Runtime {
                 at = container.GetItemsSnapshot().Count;
             }
             foreach (var line in target.Exposures) {
-                Insert(container, at++, BuildExposure(factory, line));
+                Insert(container, at++, BuildExposure(line));
             }
 
-            AddAutofocus(factory, container, plan.Autofocus, fromTemplate);
+            AddAutofocus(container, plan.Autofocus, fromTemplate);
             return container;
         }
 
-        private ISequenceItem BuildExposure(ISequencerFactory factory, ExposureLine line) {
-            var smart = factory.GetItem<SmartExposure>() ?? throw new InvalidOperationException("NINA's Smart Exposure isn't available.");
+        private ISequenceItem BuildExposure(ExposureLine line) {
+            var smart = NewItem<SmartExposure>() ?? throw new InvalidOperationException(NightManager.Core.Sequencing.SequencerRoutes.FactoryNotYet);
             if (!string.IsNullOrWhiteSpace(line.Filter)) {
                 smart.GetSwitchFilter().Filter = profiles.ActiveProfile.FilterWheelSettings.FilterWheelFilters
                     .First(f => string.Equals(f.Name, line.Filter, StringComparison.OrdinalIgnoreCase));
@@ -168,19 +182,19 @@ namespace NightManager.Plugin.Runtime {
         }
 
         /// <summary>Autofocus rules go on the target unless the template already has that kind of trigger.</summary>
-        private static void AddAutofocus(ISequencerFactory factory, IDeepSkyObjectContainer container, AutofocusRules rules, bool fromTemplate) {
+        private void AddAutofocus(IDeepSkyObjectContainer container, AutofocusRules rules, bool fromTemplate) {
             if (rules is null || container is not ITriggerable triggerable) {
                 return;
             }
             var existing = triggerable.GetTriggersSnapshot();
-            if (rules.OnFilterChange == true && !existing.OfType<AutofocusAfterFilterChange>().Any() && factory.GetTrigger<AutofocusAfterFilterChange>() is { } onFilter) {
+            if (rules.OnFilterChange == true && !existing.OfType<AutofocusAfterFilterChange>().Any() && NewTrigger<AutofocusAfterFilterChange>() is { } onFilter) {
                 triggerable.Add(onFilter);
             }
-            if (rules.EveryMinutes is double minutes && !existing.OfType<AutofocusAfterTimeTrigger>().Any() && factory.GetTrigger<AutofocusAfterTimeTrigger>() is { } timed) {
+            if (rules.EveryMinutes is double minutes && !existing.OfType<AutofocusAfterTimeTrigger>().Any() && NewTrigger<AutofocusAfterTimeTrigger>() is { } timed) {
                 timed.Amount = minutes;
                 triggerable.Add(timed);
             }
-            if (rules.TemperatureDelta is double delta && !existing.OfType<AutofocusAfterTemperatureChangeTrigger>().Any() && factory.GetTrigger<AutofocusAfterTemperatureChangeTrigger>() is { } temperature) {
+            if (rules.TemperatureDelta is double delta && !existing.OfType<AutofocusAfterTemperatureChangeTrigger>().Any() && NewTrigger<AutofocusAfterTemperatureChangeTrigger>() is { } temperature) {
                 temperature.Amount = delta;
                 triggerable.Add(temperature);
             }
@@ -189,16 +203,8 @@ namespace NightManager.Plugin.Runtime {
         // MARK: Modes
 
         private ISequenceRootContainer Root() {
-            var first = sequence.GetAllTargetsInAdvancedSequence()?.FirstOrDefault(t => t?.Parent is not null);
-            if (first is not null) {
-                return ItemUtility.GetRootContainer(first.Parent);
-            }
-            // An empty sequence: reach the root through the sequencer screen.
-            var nav = Field(sequence, "sequenceNavigation");
-            var vm = nav?.GetType().GetProperty("Sequence2VM")?.GetValue(nav);
-            var sequencer = vm?.GetType().GetProperty("Sequencer")?.GetValue(vm);
-            return sequencer?.GetType().GetProperty("MainContainer")?.GetValue(sequencer) as ISequenceRootContainer
-                ?? throw new InvalidOperationException("NINA's Advanced Sequencer isn't open yet.");
+            // Public routes only (SequencerAccess); with none, the phone is told what to do.
+            return access.RequireRoot();
         }
 
         private static ISequenceContainer TargetArea(ISequenceRootContainer root) =>
@@ -225,28 +231,34 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
-        /// <summary>
-        /// NINA's save finishes back on its UI thread, where these callers run: waiting there freezes NINA for good, so
-        /// the save runs on a pool thread and the wait is bounded.
-        /// </summary>
-        private void Save(ISequenceContainer container, string path) {
-            if (!Task.Run(() => sequence.SaveContainer(container, path, CancellationToken.None)).Wait(TimeSpan.FromSeconds(30))) {
+        /// <summary>Work on NINA's UI thread, awaited: the caller's thread is never held and NINA's is only used for the work itself.</summary>
+        private static Task<T> OnUiAsync<T>(Func<T> work) {
+            var dispatcher = Application.Current?.Dispatcher;
+            return dispatcher is null ? Task.FromResult(work()) : dispatcher.InvokeAsync(work).Task;
+        }
+
+        /// <summary>NINA's own save, awaited off the UI thread, for at most 30 seconds.</summary>
+        private async Task SaveAsync(ISequenceContainer container, string path) {
+            try {
+                await Task.Run(() => sequence.SaveContainer(container, path, CancellationToken.None)).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            } catch (TimeoutException) {
                 throw new TimeoutException($"NINA didn't finish saving {Path.GetFileName(path)}.");
             }
         }
 
         /// <summary>Saves the current sequence next to NINA's own sequences before it's replaced.</summary>
-        private string Backup() {
-            var root = Root();
+        private async Task<string> BackupAsync() {
+            var root = await OnUiAsync(Root).ConfigureAwait(false);
             var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "N.I.N.A", "NightManager backups");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, $"Before phone plan {DateTime.Now:yyyy-MM-dd HH-mm-ss}.json");
-            Save(root, path);
+            await SaveAsync(root, path).ConfigureAwait(false);
+            NightManager.Core.Sequencing.SequencerRoutes.EnsureBackedUp(path);
             return path;
         }
 
         /// <summary>NINA watches its Targets folder: a file saved there appears in the sidebar, with no dialog on the PC.</summary>
-        private void SaveToLibrary(IReadOnlyList<IDeepSkyObjectContainer> containers) {
+        private async Task SaveToLibraryAsync(IReadOnlyList<IDeepSkyObjectContainer> containers) {
             var folder = profiles.ActiveProfile.SequenceSettings.SequencerTargetsFolder;
             Directory.CreateDirectory(folder);
             foreach (var container in containers) {
@@ -255,7 +267,7 @@ namespace NightManager.Plugin.Runtime {
                 for (var i = 2; File.Exists(path); i++) {
                     path = Path.Combine(folder, $"{safe} (from phone {i}).json");
                 }
-                Save(container, path);
+                await SaveAsync(container, path).ConfigureAwait(false);
             }
         }
 
@@ -328,25 +340,8 @@ namespace NightManager.Plugin.Runtime {
             }
         }
 
-        /// <summary>NINA's sequencer factory: its items (Centre, Run Autofocus, other plugins' instructions), ready to run.</summary>
-        internal ISequencerFactory Factory() {
-            if (factory is not null) {
-                return factory;
-            }
-            var nav = Field(sequence, "sequenceNavigation");
-            factory = Field(nav, "factory") as ISequencerFactory
-                ?? throw new InvalidOperationException("Loading plans needs an update of The Night Manager for this NINA version (sequencer factory not found).");
-            return factory;
-        }
-
-        private static object Field(object owner, string name) {
-            for (var type = owner?.GetType(); type is not null; type = type.BaseType) {
-                if (type.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance) is { } field) {
-                    return field.GetValue(owner);
-                }
-            }
-            return null;
-        }
+        /// <summary>NINA's sequencer factory (other plugins' instructions included): known once a sequence has run in this session.</summary>
+        internal ISequencerFactory Factory() => access.RequireFactory();
 
         /// <summary>The sequencer lives on NINA's UI thread.</summary>
         private static T OnUi<T>(Func<T> work) {
