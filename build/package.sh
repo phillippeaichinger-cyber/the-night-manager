@@ -51,10 +51,11 @@ trap 'rm -rf "$STAGE"' EXIT
 # printed from the result file. A failed run's result file stays in artifacts/test-results (the CI workflow keeps
 # it); a passed run's is removed, so the output folder holds only the archives.
 RESULTS="$PLUGIN/artifacts/test-results"
-run_tests() {   # run_tests <project folder> <NINA version>
-    local name; name="$(basename "$1")-nina$2"
+run_tests() {   # run_tests <project folder> <NINA version> [more dotnet test arguments]
+    local project="$1" version="$2"; shift 2
+    local name; name="$(basename "$project")-nina$version"
     rm -f "$RESULTS/$name.trx"
-    if dotnet test "$1" "${RELEASE[@]}" -p:NinaTarget="$2" --no-build -nologo -v quiet \
+    if dotnet test "$project" "${RELEASE[@]}" -p:NinaTarget="$version" --no-build -nologo -v quiet "$@" \
         --logger "trx;LogFileName=$name.trx" --results-directory "$RESULTS"; then
         rm -f "$RESULTS/$name.trx"
         return 0
@@ -74,15 +75,20 @@ run_tests() {   # run_tests <project folder> <NINA version>
     return 1
 }
 ZIPS=()
+FAILED=()
 for T in 3.2 3.3; do
     echo "==> NINA $T, $CHANNEL channel, ${COMMIT:-no commit known}"
     # Always compiled afresh from the sources checked out: nothing left in bin/ or obj/ by an earlier build is reused.
     dotnet build "$PLUGIN/NightManager.slnx" "${RELEASE[@]}" -p:NinaTarget=$T --no-incremental -nologo -v quiet -clp:ErrorsOnly
-    run_tests "$PLUGIN/tests/NightManager.Core.Tests" "$T"
+    # Every test pass runs, for both NINA versions, before a failure stops the script: one run shows all of them.
+    run_tests "$PLUGIN/tests/NightManager.Core.Tests" "$T" || FAILED+=("NightManager.Core.Tests, NINA $T")
     # The plugin's own tests need the Windows desktop runtime: they run where there is one (the Windows build machine).
+    # Left out: the one test that starts the real service (category StartsThePlugin). It uses the machine's own
+    # plugin folder and pairing, so it is run by hand on a machine set aside for it, never by a build.
     if [[ "${OS:-}" == Windows_NT ]]; then
-        run_tests "$PLUGIN/tests/NightManager.Tests" "$T"
+        run_tests "$PLUGIN/tests/NightManager.Tests" "$T" --filter "TestCategory!=StartsThePlugin" || FAILED+=("NightManager.Tests, NINA $T")
     fi
+    [[ ${#FAILED[@]} -eq 0 ]] || continue
     case $T in 3.2) TFM=net8.0-windows ;; 3.3) TFM=net10.0-windows ;; esac
     OUT="$PLUGIN/src/NightManager/bin/nina$T$SUFFIX/Release/$TFM"
     D="$STAGE/nina$T/The Night Manager"
@@ -146,5 +152,10 @@ PY
     echo "    $ZIP ($(du -h "$ZIP" | cut -f1))"
     echo "    $MZIP (for NINA's plugin manager)"
 done
+if [[ ${#FAILED[@]} -gt 0 ]]; then
+    echo "==> Tests failed, nothing was packed:" >&2
+    printf '    %s\n' "${FAILED[@]}" >&2
+    exit 1
+fi
 (cd "$OUTDIR" && sha256sum "${ZIPS[@]}" > SHA256SUMS.txt)
 echo "    $OUTDIR/SHA256SUMS.txt"

@@ -14,6 +14,8 @@ using System.Windows;
 namespace NightManager.Plugin.Tests {
     [NonParallelizable, Apartment(ApartmentState.STA)]
     public class CompositionTests {
+        public const string StartsThePlugin = "StartsThePlugin";
+
         /// <summary>Exactly the services NINA's PluginLoader.GetContainer provides that this plugin imports.</summary>
         private static CompositionContainer Create() {
             var container = new CompositionContainer(new AssemblyCatalog(typeof(Plugin).Assembly));
@@ -36,11 +38,31 @@ namespace NightManager.Plugin.Tests {
             container.ComposeExportedValue(Mock.Of<IImageSaveMediator>());
             container.ComposeExportedValue(Mock.Of<ISequenceMediator>());
             container.ComposeExportedValue(Mock.Of<INighttimeCalculator>());
+            container.ComposeExportedValue(Mock.Of<IMessageBroker>());
+            container.ComposeExportedValue(Mock.Of<IImagingMediator>());
+            container.ComposeExportedValue(Mock.Of<NINA.Image.Interfaces.IImageDataFactory>());
+            container.ComposeExportedValue(Mock.Of<ISwitchMediator>());
             return container;
         }
 
+        /// <summary>What NINA does when it loads the plugin: every import of the manifest and its service is one NINA provides.</summary>
         [Test]
-        public async Task ManifestComposes_StartsAndStopsCleanly() {
+        public void ManifestComposesFromWhatNinaProvides() {
+            using var container = Create();
+            var manifest = (Plugin)container.GetExportedValue<IPluginManifest>();
+
+            Assert.That(manifest.Service, Is.Not.Null);
+            Assert.That(NightManagerRuntime.Current, Is.Null, "composing alone starts nothing");
+        }
+
+        /// <summary>
+        /// Starts the real service, as NINA does on load. It uses this machine's own plugin folder under NINA's
+        /// application data (settings, the pairing credential) and the real service address, so it is only for a
+        /// machine set aside for it: on a paired PC it would run as that rig. The build script leaves this category
+        /// out (build/package.sh).
+        /// </summary>
+        [Test, Category(StartsThePlugin)]
+        public async Task ManifestStartsAndStopsCleanly() {
             using var container = Create();
             var manifest = (Plugin)container.GetExportedValue<IPluginManifest>();
 
@@ -59,7 +81,10 @@ namespace NightManager.Plugin.Tests {
 
             var items = parts.GetExportedValues<NINA.Sequencer.SequenceItem.ISequenceItem>().ToList();
 
-            Assert.That(items.Select(i => i.GetType().Name), Is.EquivalentTo(new[] { "NotifyPhoneInstruction", "EndSessionInstruction" }));
+            Assert.That(items.Select(i => i.GetType().Name), Is.EquivalentTo(new[] {
+                "NotifyPhoneInstruction", "EndSessionInstruction", "NightEndingInstruction", "AskPhoneInstruction", "WaitForGoInstruction", "WakeMeUpInstruction",
+                "SendLatestImageInstruction", "NoteToTimelineInstruction", "StartLockScreenInstruction", "PausePointInstruction",
+            }));
         }
 
         [Test]
