@@ -90,8 +90,22 @@ public class LocalLinkServerTests {
         LocalLinkLimits? limits = null, TimeProvider? time = null) {
         var cert = LocalLinkIdentity.CreateCertificate("test-pc");
         var server = new LocalLinkServer(cert, Key, source ?? new Source(), allows ?? ((_, _) => true), controlKey: ControlKey, limits: limits, time: time);
-        server.Start([System.Net.IPAddress.Loopback], 48950 + Random.Shared.Next(0, 1000));
+        // A port the system says is free. A port picked by the test itself can lie in a range Windows keeps back (its
+        // own dynamic ports from 49152, and ranges reserved by Hyper-V): there every bind is refused, the server
+        // listens on nothing and the test fails with "127.0.0.1:0".
+        server.Start([System.Net.IPAddress.Loopback], FreePort());
+        Assert.That(server.Port, Is.GreaterThan(0), "the test's local link server could not listen on this machine");
         return (server, LocalLinkIdentity.Fingerprint(cert));
+    }
+
+    private static int FreePort() {
+        var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        probe.Start();
+        try {
+            return ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        } finally {
+            probe.Stop();
+        }
     }
 
     /// <summary>A phone: pins the certificate by fingerprint and signs the request.</summary>

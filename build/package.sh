@@ -65,7 +65,7 @@ run_tests() {   # run_tests <project folder> <NINA version>
             /<UnitTestResult / { failed = ($0 ~ /outcome="Failed"/); lines = 0
                 if (failed && match($0, /testName="[^"]*"/)) print "  " substr($0, RSTART + 10, RLENGTH - 11) }
             failed && !/<UnitTestResult / && lines < 14 {
-                text = $0; gsub(/<[^>]*>/, "", text); gsub(/&quot;/, "\"", text); gsub(/&lt;/, "<", text); gsub(/&gt;/, ">", text); gsub(/&amp;/, "\\&", text)
+                text = $0; gsub(/<[^>]*>/, "", text); gsub(/&#xD;/, "", text); gsub(/&quot;/, "\"", text); gsub(/&lt;/, "<", text); gsub(/&gt;/, ">", text); gsub(/&amp;/, "\\&", text)
                 if (text ~ /[^ \t]/) { print "      " text; lines++ } }
             /<\/UnitTestResult>/ { failed = 0 }' >&2 || true
     else
