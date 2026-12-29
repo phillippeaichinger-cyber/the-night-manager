@@ -25,7 +25,7 @@ Nothing is ever deleted. Files are moved only if you tick "Move rejected subs" a
 The package includes `Launcher/NightManager.Launcher.exe`. It's off until you turn it on in the options. When on, it's registered at Windows logon and reopens NINA after a power cut or restart, with the plan you chose in the app. Turning it off removes the registration.
 
 ## Pier camera helper (optional)
-The package also includes `PierCam/NightManager.PierCam.exe`. It is used only when you choose a ZWO camera plugged into the PC as a pier camera: it takes that camera's pictures in its own process, so NINA's own ZWO camera never shares the driver with it. The plugin starts it the first time such a camera is used and it stops when NINA closes; it is never registered to start with Windows and opens no network connection. If you don't use a ZWO pier camera it never runs, and you can delete the `PierCam` folder.
+The package also includes `PierCam/NightManager.PierCam.exe`. It is used only when you choose a ZWO camera plugged into the PC as a pier camera: it takes that camera's pictures in its own process, so NINA's own ZWO camera never shares the driver with it. The plugin starts it the first time such a camera is used and it stops when NINA closes; it is never registered to start with Windows and opens no network connection. Without a ZWO pier camera it never runs; you can delete the `PierCam` folder.
 
 ## Free and Pro
 The plugin is free. The app is free for one rig: live view, every alert (safety ones included), the remote actions and a few AI night reports a month. An optional Pro subscription adds several rigs and sites in one app, sharing, coaching and nightly reports, and pays for running the service for everyone. NINA's own functions, and data from other free plugins such as Target Scheduler, are never behind the paywall.
@@ -36,7 +36,7 @@ Sent: equipment state, events, frame numbers, optional small previews, and each 
 During the beta, focus and optics measurements, equipment specifications and the site's latitude rounded to the nearest degree are also copied into our research data, filed under a random code and not under your account, to help build new features. Switch it off in *Options → The Night Manager → Data and privacy → Share focus and optics data for research*: the copying stops and what is held for that rig is deleted (if the owner has switched on *Help improve SNR forecasts* in the app, the rig's SNR records stay until that is switched off). Privacy policy: https://www.ninanightagent.com/privacy
 
 ## Build and licences
-The release archives are built by GitHub Actions in the public repository, from the tagged source commit. The licence texts of the libraries shipped alongside (LibVLC, LibVLCSharp, .NET libraries) are in the `licenses` folder.
+The release archives are built by GitHub Actions in the public repository, from the tagged source commit. Licence texts of the bundled libraries (LibVLC, LibVLCSharp, .NET) are in the `licenses` folder.
 
 ## Help
 Guide: https://www.ninanightagent.com/guide · Questions and bug reports: the Night Manager Discord (https://discord.gg/yz2RNBPYYk), with NINA's log. This plugin is not supported by the N.I.N.A. team.

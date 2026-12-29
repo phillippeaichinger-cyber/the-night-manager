@@ -142,8 +142,12 @@ public partial class NinaRulesGuardTests {
 
     [Test]
     public void TheDescriptionKeepsItsRequiredLinesAndLength() {
-        var text = File.ReadAllText(Path.Combine(Root, "manifest-description.md")).Trim();
+        // Counted as it is published: the manifest carries the text with plain line feeds. A Windows checkout may
+        // give the file CRLF line ends, which are not part of the description (they made this 10,026 on GitHub's
+        // Windows runner for a text of 9,983).
+        var text = File.ReadAllText(Path.Combine(Root, "manifest-description.md")).Replace("\r\n", "\n").Trim();
         Assert.That(text.Length, Is.LessThan(10_000), "NINA's plugin list takes a description of under 10,000 characters.");
+        Assert.That(text, Does.Not.Contain("\r"), "no stray carriage return in the description");
         Assert.That(text, Does.Contain("AI-assisted coding"), "the description says the plugin is built with AI-assisted coding");
         Assert.That(text, Does.Contain("All code has been reviewed and tested by the author."));
     }

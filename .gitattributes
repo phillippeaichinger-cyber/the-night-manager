@@ -1,0 +1,2 @@
+# The description is published with plain line feeds; keep it so on every checkout (its length is checked).
+manifest-description.md text eol=lf
