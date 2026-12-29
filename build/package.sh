@@ -46,15 +46,42 @@ RELEASE=(-c Release -p:NmChannel="$CHANNEL" -p:ContinuousIntegrationBuild=true)
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+
+# Runs one test project. The quiet run prints only the totals, so when a test fails its name, message and place are
+# printed from the result file. A failed run's result file stays in artifacts/test-results (the CI workflow keeps
+# it); a passed run's is removed, so the output folder holds only the archives.
+RESULTS="$PLUGIN/artifacts/test-results"
+run_tests() {   # run_tests <project folder> <NINA version>
+    local name; name="$(basename "$1")-nina$2"
+    rm -f "$RESULTS/$name.trx"
+    if dotnet test "$1" "${RELEASE[@]}" -p:NinaTarget="$2" --no-build -nologo -v quiet \
+        --logger "trx;LogFileName=$name.trx" --results-directory "$RESULTS"; then
+        rm -f "$RESULTS/$name.trx"
+        return 0
+    fi
+    echo "==> Failed tests in $name:" >&2
+    if [[ -f "$RESULTS/$name.trx" ]]; then
+        tr -d '\r' < "$RESULTS/$name.trx" | awk '
+            /<UnitTestResult / { failed = ($0 ~ /outcome="Failed"/); lines = 0
+                if (failed && match($0, /testName="[^"]*"/)) print "  " substr($0, RSTART + 10, RLENGTH - 11) }
+            failed && !/<UnitTestResult / && lines < 14 {
+                text = $0; gsub(/<[^>]*>/, "", text); gsub(/&quot;/, "\"", text); gsub(/&lt;/, "<", text); gsub(/&gt;/, ">", text); gsub(/&amp;/, "\\&", text)
+                if (text ~ /[^ \t]/) { print "      " text; lines++ } }
+            /<\/UnitTestResult>/ { failed = 0 }' >&2 || true
+    else
+        echo "  (no result file was written: the test run did not start)" >&2
+    fi
+    return 1
+}
 ZIPS=()
 for T in 3.2 3.3; do
     echo "==> NINA $T, $CHANNEL channel, ${COMMIT:-no commit known}"
     # Always compiled afresh from the sources checked out: nothing left in bin/ or obj/ by an earlier build is reused.
     dotnet build "$PLUGIN/NightManager.slnx" "${RELEASE[@]}" -p:NinaTarget=$T --no-incremental -nologo -v quiet -clp:ErrorsOnly
-    dotnet test "$PLUGIN/tests/NightManager.Core.Tests" "${RELEASE[@]}" -p:NinaTarget=$T --no-build -nologo -v quiet
+    run_tests "$PLUGIN/tests/NightManager.Core.Tests" "$T"
     # The plugin's own tests need the Windows desktop runtime: they run where there is one (the Windows build machine).
     if [[ "${OS:-}" == Windows_NT ]]; then
-        dotnet test "$PLUGIN/tests/NightManager.Tests" "${RELEASE[@]}" -p:NinaTarget=$T --no-build -nologo -v quiet
+        run_tests "$PLUGIN/tests/NightManager.Tests" "$T"
     fi
     case $T in 3.2) TFM=net8.0-windows ;; 3.3) TFM=net10.0-windows ;; esac
     OUT="$PLUGIN/src/NightManager/bin/nina$T$SUFFIX/Release/$TFM"

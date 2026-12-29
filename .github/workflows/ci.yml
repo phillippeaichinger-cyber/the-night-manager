@@ -27,6 +27,13 @@ jobs:
       - name: Build, test and pack (NINA 3.2 and 3.3)
         shell: bash
         run: build/package.sh live artifacts/release
+      # When a test fails the script has already named it in the log; the full result files are kept as well.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: test-results
+          path: artifacts/test-results/
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: night-manager-plugin
