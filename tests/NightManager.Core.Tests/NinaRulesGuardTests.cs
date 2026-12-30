@@ -138,6 +138,39 @@ public partial class NinaRulesGuardTests {
             + Environment.NewLine + string.Join(Environment.NewLine, problems));
     }
 
+    // MARK: Account
+
+    /// <summary>One method's code, from its first line to the line that closes it.</summary>
+    private static string Method(string file, string signature) {
+        var lines = File.ReadAllLines(Path.Combine(Root, "src", "NightManager", "Runtime", file));
+        var start = Array.FindIndex(lines, l => l.Contains(signature, StringComparison.Ordinal));
+        Assert.That(start, Is.GreaterThanOrEqualTo(0), $"{signature} was not found in {file}");
+        var close = lines[start][..^lines[start].TrimStart().Length] + "}";
+        return string.Join('\n', lines.Skip(start).TakeWhile((l, i) => i == 0 || l != close));
+    }
+
+    [Test]
+    public void AChangeOfAccountForgetsWhatWasKeptForTheOldOne() {
+        // The service itself needs NINA to run, so its wiring is read here; what each call does is in AccountChangeTests.
+        var unpair = Method("NightManagerService.cs", "public void Unpair()");
+        var paste = Method("NightManagerService.cs", "public bool TrySetManualCredential(");
+        var swap = Method("NightManagerService.cs", "private void SetCredential(");
+        var queue = Method("NightManagerService.Account.cs", "private void ForgetOwnQueue()");
+        var lanes = Method("NightManagerService.Account.cs", "private void ForgetOwnLanes()");
+        var answer = Method("NightManagerService.Watch.cs", "private void NoteServerAnswer(");
+        Assert.Multiple(() => {
+            Assert.That(unpair.IndexOf("BeginAccountChange(null)", StringComparison.Ordinal), Is.GreaterThan(0).And.LessThan(unpair.IndexOf("credentials.Delete()", StringComparison.Ordinal)), "noted before the key goes");
+            Assert.That(unpair, Does.Contain("ForgetOldAccount"));
+            Assert.That(paste, Does.Contain("ForgetOldAccount()").And.Contain("accountChanged: true"));
+            Assert.That(swap, Does.Contain("ForgetOwnQueue()").And.Contain("account.ForgetPlan()"));
+            Assert.That(queue, Does.Contain("sync?.ForgetAccount()").And.Contain("planFeatures = PlanFeatures.Unknown").And.Contain("storageWarningsAfresh"));
+            Assert.That(lanes, Does.Contain("ForgetGradingLimits()").And.Contain("sessions?.Forget()"));
+            Assert.That(Method("NightManagerService.Account.cs", "private void BeginAccountChange("), Does.Contain("sync?.BeginAccountChange()"));
+            Assert.That(Method("NightManagerService.cs", "private async void RunCommands("), Does.Contain("Enqueue(answer, epoch)").And.Contain("sync.AccountEpoch == epoch"));
+            Assert.That(answer, Does.Contain("RigIsBehind"), "the old account's plan is not taken over after the change");
+        });
+    }
+
     // MARK: Description
 
     [Test]
@@ -150,5 +183,17 @@ public partial class NinaRulesGuardTests {
         Assert.That(text, Does.Not.Contain("\r"), "no stray carriage return in the description");
         Assert.That(text, Does.Contain("AI-assisted coding"), "the description says the plugin is built with AI-assisted coding");
         Assert.That(text, Does.Contain("All code has been reviewed and tested by the author."));
+    }
+
+    [Test]
+    public void ThePluginFileCarriesThePublishedDescription() {
+        // NINA reads the installed plugin's description from the file itself; it was empty up to 2.5.7, without the
+        // AI-assistance line the manifest has (a fault the plugin list's reviewer names).
+        var props = System.Xml.Linq.XDocument.Load(Path.Combine(Root, "Plugin.props"));
+        var text = props.Descendants("PluginLongDescription").Single();
+        Assert.That(text.Value, Does.Contain("ReadAllText('$(MSBuildThisFileDirectory)manifest-description.md')"));
+        Assert.That(text.Attribute("Condition")?.Value, Is.EqualTo("'$(MSBuildProjectName)' == 'NightManager'"));
+        Assert.That(props.Descendants("AssemblyMetadata").Single(m => m.Attribute("Include")?.Value == "LongDescription").Attribute("Value")?.Value,
+            Is.EqualTo("$(PluginLongDescription)"));
     }
 }

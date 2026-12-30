@@ -45,6 +45,16 @@ public sealed class StorageWatch {
 
     public string? SessionId { get; set; }
 
+    /// <summary>
+    /// The account changed: the warnings given so far went to the old one (or, unpaired, to nobody). A drive that is
+    /// still low is warned about again at the next look; nothing is said about one that isn't.
+    /// </summary>
+    public void Forget() {
+        openSeverity = null;
+        systemSeverity = null;
+        SessionId = null;
+    }
+
     public const long Gb = 1024L * 1024 * 1024;
 
     public IReadOnlyList<EventItem> Observe(StorageState? storage, DateTimeOffset now, TimeSpan? nightLeft = null, TimeSpan? sessionElapsed = null) {

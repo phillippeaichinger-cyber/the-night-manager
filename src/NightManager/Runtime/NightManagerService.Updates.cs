@@ -24,6 +24,7 @@ namespace NightManager.Plugin.Runtime {
             // Whether a phone can be reached (NightManagerService.Alerts.cs): kept in memory, as it's only true now.
             // The hub switch (NightManagerService.Hub.cs): on, off or moved, as this answer says.
             ApplyHubSwitch();
+            NoteAccount();
             NoteAlertReach(answer.AlertReach);
             NoteServerAnswer(answer);
             // Starting values from rigs like this one (NightManagerService.Fleet.cs): sent with some answers only.

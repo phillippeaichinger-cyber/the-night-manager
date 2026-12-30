@@ -12,8 +12,8 @@
       build, a.b.c.1 from the NINA 3.3 build), so "is a newer one out" is asked on one line for both.
       build/package.sh, release.yml and tools/make-nina-manifests.py read these lines.
     -->
-    <Version Condition="'$(Version)' == ''">2.5.7.0</Version>
-    <Nina33Version>2.6.0.0</Nina33Version>
+    <Version Condition="'$(Version)' == ''">2.5.8.0</Version>
+    <Nina33Version>2.6.1.0</Nina33Version>
     <NmReleaseVersion>$(Version)</NmReleaseVersion>
     <NmReleaseVersion Condition="'$(NinaTarget)' == '3.3' and $(Version.EndsWith('.0'))">$(Version.Substring(0, $(Version.LastIndexOf('.')))).1</NmReleaseVersion>
     <Version Condition="'$(NinaTarget)' == '3.3'">$(Nina33Version)</Version>
@@ -27,7 +27,8 @@
     <Company>Phil Aichinger</Company>
     <Authors>Phil Aichinger</Authors>
     <Description>Monitor your NINA observatory from your phone: live telemetry, smart alerts, sub grading and AI night reports.</Description>
-    <PluginLongDescription></PluginLongDescription>
+    <!-- The published description, word for word, in the plugin's own file too: NINA's installed list and the manifest say the same. -->
+    <PluginLongDescription Condition="'$(MSBuildProjectName)' == 'NightManager'">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)manifest-description.md').Trim())</PluginLongDescription>
     <RepositoryUrl>https://github.com/phillippeaichinger-cyber/the-night-manager</RepositoryUrl>
     <PluginHomepage>https://www.ninanightagent.com</PluginHomepage>
     <PluginTags>monitoring,mobile,notifications,remote,alerts,android,iphone</PluginTags>

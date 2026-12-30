@@ -107,7 +107,8 @@ namespace NightManager.Plugin.Runtime {
             if (commands is null || lifetime is null || lifetime.IsCancellationRequested) {
                 return false;
             }
-            _ = Task.Run(() => OnCommandsReceived(this, [command]));
+            var epoch = sync.AccountEpoch;
+            _ = Task.Run(() => RunCommands(epoch, [command]));
             return true;
         }
     }

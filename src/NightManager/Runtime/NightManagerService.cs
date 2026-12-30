@@ -271,7 +271,14 @@ namespace NightManager.Plugin.Runtime {
                 RigName = profile?.Name;
                 dataDirectory = Path.Combine(RootDirectory, "rigs", RigId);
                 MigrateSingleRigData();
+                // The account changed while this profile's NINA was closed: what its folder holds goes before anything is opened.
+                account = new AccountMemory(RootDirectory);
+                ForgetStaleRigFolder();
                 Settings = RigSettings.Load(SettingsPath, seedPath: InstallationSettingsPath);
+                if (staleLimitsAtStart) {
+                    staleLimitsAtStart = false;
+                    ForgetGradingLimits();
+                }
                 registry = new RigRegistry(Path.Combine(RootDirectory, "rigs"));
                 PublishRig();
 
@@ -344,6 +351,14 @@ namespace NightManager.Plugin.Runtime {
                 StartScheduler();
                 profiles.ProfileChanged += OnProfileChanged;
                 lifetime = new CancellationTokenSource();
+                // Before anything is sent: what an earlier account left in the queue (see ForgetStaleRigFolder), and
+                // any folder put aside in an earlier run, are removed in the background.
+                if (staleQueueAtStart) {
+                    staleQueueAtStart = false;
+                    ForgetOwnQueue();
+                } else {
+                    StartQueuePurge();
+                }
 
                 if (Settings.Enabled) {
                     syncLoop = Task.Run(() => sync.RunAsync(lifetime.Token));
@@ -556,11 +571,15 @@ namespace NightManager.Plugin.Runtime {
 
                     if (previous is not null || credential is not null) {
                         if (previous?.Value != credential?.Value) {
+                            // Another NINA instance unpaired or paired: this one drops what it holds before its next send.
+                            FollowAccountChange(keyChanged: true);
                             sync?.CredentialsChanged();
                         }
                     }
                 }
 
+                // Every check, not only when the key changed: an Unpair elsewhere is never missed.
+                FollowAccountChange(keyChanged: false);
                 return credential;
             }
         }
@@ -623,7 +642,18 @@ namespace NightManager.Plugin.Runtime {
                     return;
                 }
 
-                SetCredential(issued);
+                // Another observatory than the one this PC's data was collected for (or unknown): that data goes first.
+                // The same observatory keeps its queue, so pairing again after a reinstall loses nothing.
+                // Off NINA's own thread (files are deleted, connections restarted), and in turn after any Unpair still at work.
+                await ChangeAccountAsync(() => {
+                    var another = account.IsAnotherAccount(result.ObservatoryId);
+                    if (another) {
+                        BeginAccountChange(result.ObservatoryId);
+                        ForgetOldAccount();
+                    }
+
+                    SetCredential(issued, another);
+                });
                 NINA.Core.Utility.Notification.Notification.ShowSuccess($"Night Manager paired{(result.ObservatoryName is null ? "" : " with " + result.ObservatoryName)}.");
             } catch (OperationCanceledException) {
                 PairingProgressChanged?.Invoke(this, new PairingProgress(PairingState.Idle, null, null, "Pairing cancelled."));
@@ -641,33 +671,60 @@ namespace NightManager.Plugin.Runtime {
                 return false;
             }
 
-            SetCredential(parsed);
+            // A pasted key does not say which observatory it is for: nothing collected before it is sent with it.
+            // Done off NINA's own thread; the status line follows when the key is in use.
+            _ = ChangeAccountAsync(() => {
+                BeginAccountChange(null);
+                ForgetOldAccount();
+                SetCredential(parsed, accountChanged: true);
+            });
             return true;
         }
 
         public void Unpair() {
-            credentials.Delete();
+            // First the note that the account changed, then the key: another NINA instance that looks in between
+            // already finds its folder behind, and drops what it holds as soon as it sees the key gone.
+            Interlocked.Increment(ref accountChangesInHand);
+            var handedOver = false;
+            try {
+                BeginAccountChange(null);
+                credentials.Delete();
 
-            lock (credentialGate) {
-                credential = null;
-                credentialStamp = DateTime.MinValue;
-                credentialCheckedAt = DateTimeOffset.UtcNow;
+                lock (credentialGate) {
+                    credential = null;
+                    credentialStamp = DateTime.MinValue;
+                    credentialCheckedAt = DateTimeOffset.UtcNow;
+                }
+
+                sync.CredentialsChanged();
+                StatusChanged?.Invoke(this, EventArgs.Empty);
+                // Everything waiting to be sent or stored for this account goes, for every profile on this PC: off
+                // NINA's own thread (thousands of files, connections to close). With no key nothing is sent meanwhile,
+                // and a pairing started straight away waits its turn behind this.
+                _ = ChangeAccountAsync(ForgetOldAccount).ContinueWith(_ => Interlocked.Decrement(ref accountChangesInHand), TaskScheduler.Default);
+                handedOver = true;
+            } finally {
+                if (!handedOver) {
+                    // Something above failed: this instance must not stay "changing the account" for good.
+                    Interlocked.Decrement(ref accountChangesInHand);
+                }
             }
-
-            ForgetSupportId();
-            ForgetAlertReach();
-            sync.CredentialsChanged();
-            ReconcileLocalLink();
-            StatusChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        private void SetCredential(ApiCredential value) {
+        private void SetCredential(ApiCredential value, bool accountChanged = false) {
             credentials.Save(value);
 
             lock (credentialGate) {
                 credential = value;
                 credentialStamp = credentials.LastWriteTimeUtc;
                 credentialCheckedAt = DateTimeOffset.UtcNow;
+                if (accountChanged) {
+                    // An answer to the old key may have come in since the forgetting: its plan flags go as well.
+                    account.ForgetPlan();
+                    // Whatever was queued under the old key in the moment between forgetting and this swap goes too:
+                    // queueing asks for the key under this lock, so nothing from before it can be sent with the new one.
+                    ForgetOwnQueue();
+                }
             }
 
             sync.CredentialsChanged();
@@ -1828,12 +1885,15 @@ namespace NightManager.Plugin.Runtime {
             return new DateTimeOffset(specified.ToUniversalTime(), TimeSpan.Zero);
         }
 
-        private async void OnCommandsReceived(object sender, IReadOnlyList<RemoteCommand> received) {
+        private void OnCommandsReceived(object sender, IReadOnlyList<RemoteCommand> received) => RunCommands(sync.AnswerEpoch, received);
+
+        /// <summary>Runs commands that came for the account of <paramref name="epoch"/>: none after a change of account, and no answer to the next one.</summary>
+        private async void RunCommands(int epoch, IReadOnlyList<RemoteCommand> received) {
             try {
                 // Each instance only acts on commands for its own rig (or unaddressed, observatory-wide ones).
                 var mine = received.Where(c => c.RigId is null || string.Equals(c.RigId, RigId, StringComparison.OrdinalIgnoreCase)).ToList();
                 // Each answer goes into the on-disk outbox as soon as it exists (see ProcessAsync), not after the batch.
-                await commands.ProcessAsync(mine, lifetime.Token, Enqueue);
+                await commands.ProcessAsync(mine, lifetime.Token, answer => Enqueue(answer, epoch), () => sync.AccountEpoch == epoch);
                 sync.Wake();
             } catch (OperationCanceledException) {
             } catch (Exception ex) {
@@ -1892,12 +1952,14 @@ namespace NightManager.Plugin.Runtime {
             Data = data
         };
 
-        private void Enqueue(IngestItem item) {
+        private void Enqueue(IngestItem item) => Enqueue(item, sync?.AccountEpoch ?? 0);
+
+        private void Enqueue(IngestItem item, int epoch) {
             // Event texts and command results often carry an exception's or NINA's own words: folders, the Windows
             // user name and the PC's name are taken out here, the one place everything queued passes.
             item = NightManager.Core.Privacy.PathScrubber.Clean(item);
             try {
-                sync?.Enqueue(item);
+                sync?.EnqueueFor(epoch, item);
             } catch (Exception ex) {
                 NinaLog.Instance.Error("Could not queue item", ex);
             }

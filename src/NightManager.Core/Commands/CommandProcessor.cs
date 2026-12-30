@@ -130,8 +130,10 @@ public sealed class CommandProcessor {
     /// the moment it exists, BEFORE its command stops counting as running: the service puts it in the on-disk outbox
     /// there, so a crash later in the same batch can't lose an answer that was already known. (Without it the answers
     /// only reached the outbox after the whole batch.) Interrupted answers from the last start go to it first.
+    /// <paramref name="current"/>, when given, says whether the account the commands came from is still the paired one:
+    /// once it isn't, no further command runs, and the answer of the one that was running is dropped.
     /// </summary>
-    public async Task<IReadOnlyList<CommandResultItem>> ProcessAsync(IEnumerable<RemoteCommand> commands, CancellationToken token, Action<CommandResultItem>? answered = null) {
+    public async Task<IReadOnlyList<CommandResultItem>> ProcessAsync(IEnumerable<RemoteCommand> commands, CancellationToken token, Action<CommandResultItem>? answered = null, Func<bool>? current = null) {
         var results = new List<CommandResultItem>(TakeInterrupted());
         foreach (var result in results) {
             answered?.Invoke(result);
@@ -141,6 +143,11 @@ public sealed class CommandProcessor {
 
         try {
             foreach (var command in commands.OrderBy(c => c.IssuedAt)) {
+                if (current?.Invoke() == false) {
+                    log.Info("Night Manager: the account changed, so the old account's remaining commands are not run");
+                    break;
+                }
+
                 if (!Remember(command.Id)) {
                     continue;
                 }
@@ -158,6 +165,11 @@ public sealed class CommandProcessor {
                 SaveProcessedIds();
 
                 var result = await ExecuteOneAsync(command, token).ConfigureAwait(false);
+                if (current?.Invoke() == false) {
+                    // Its answer belongs to the old account. The lists on disk were deleted with the account.
+                    running.Remove(command.Id);
+                    break;
+                }
                 results.Add(result);
                 // Queued before it stops counting as running, so no crash leaves it neither answered nor interrupted.
                 answered?.Invoke(result);
@@ -331,6 +343,30 @@ public sealed class CommandProcessor {
         // Often an exception's own words: no folders or user name in what is sent back.
         Message = Privacy.PathScrubber.Scrub(message)
     };
+
+    /// <summary>
+    /// The account changed: the answered and running command lists (on disk and in memory) and any answers still owed
+    /// for interrupted commands were the old account's, and are dropped.
+    /// </summary>
+    public void Forget() {
+        lock (interrupted) {
+            interrupted.Clear();
+        }
+        lock (processed) {
+            processed.Clear();
+            processedOrder.Clear();
+            running.Clear();
+            foreach (var path in new[] { processedIdsPath, RunningPath }) {
+                try {
+                    if (path is not null) {
+                        File.Delete(path);
+                    }
+                } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                    log.Warning($"Could not delete a command list: {ex.Message}");
+                }
+            }
+        }
+    }
 
     /// <summary>This command id was taken before (it ran, is running, or was refused): a second copy is never run.</summary>
     public bool Seen(string id) {

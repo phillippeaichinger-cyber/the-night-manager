@@ -123,6 +123,21 @@ public sealed class SessionTracker {
         }
     }
 
+    /// <summary>
+    /// The account changed: the session in progress (its frames, counts and times) was the old account's. It is dropped
+    /// without an ending being sent; the next frame or sequence start begins a new one.
+    /// </summary>
+    public void Forget() {
+        lock (gate) {
+            current = null;
+            sequenceCarriesOver = false;
+            try {
+                Save();
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            }
+        }
+    }
+
     /// <summary>Items to enqueue (start marker, etc.).</summary>
     public IReadOnlyList<IngestItem> OnSequenceStarted(DateTimeOffset now) {
         lock (gate) {

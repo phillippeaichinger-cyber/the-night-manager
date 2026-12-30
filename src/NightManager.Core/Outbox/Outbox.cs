@@ -30,6 +30,8 @@ public sealed class DurableOutbox {
     private readonly string rootDirectory;
     private volatile IReadOnlyList<(DestinationQueue Queue, Func<bool> Accepting)> destinations = [];
     private long nextOrder;
+    /// <summary>After a change of account, while a folder could not be put aside: nothing is given out or taken in.</summary>
+    private bool held;
 
     public DurableOutbox(string rootDirectory, OutboxLimits? limits = null) {
         this.limits = limits ?? new OutboxLimits();
@@ -46,7 +48,7 @@ public sealed class DurableOutbox {
     public int Count {
         get {
             lock (gate) {
-                return Directory.EnumerateFiles(itemsDirectory, "*" + ItemExtension).Count();
+                return held ? 0 : Directory.EnumerateFiles(itemsDirectory, "*" + ItemExtension).Count();
             }
         }
     }
@@ -74,6 +76,9 @@ public sealed class DurableOutbox {
         var json = NmJson.Serialize<IngestItem>(item);
 
         lock (gate) {
+            if (held) {
+                return;
+            }
             if (!blob.IsEmpty) {
                 WriteAtomic(BlobPath(item.Id), blob);
             }
@@ -98,6 +103,10 @@ public sealed class DurableOutbox {
     /// <summary>Oldest-first entries, up to the given count and approximate serialized size.</summary>
     public IReadOnlyList<OutboxEntry> Peek(int maxItems, long maxBytes) {
         lock (gate) {
+            if (held) {
+                // What is here is the old account's and could not be put aside yet: it is not sent.
+                return [];
+            }
             var entries = new List<OutboxEntry>();
             long bytes = 0;
 
@@ -169,6 +178,123 @@ public sealed class DurableOutbox {
                     TryDelete(entry.BlobPath);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Forgets everything at once, for a change of account (<see cref="Sync.AccountMemory"/>): the folders of what
+    /// waits to be sent, its pictures, what was set aside and every destination's copies are renamed aside into a
+    /// <c>forget-…</c> folder (one rename each, however many files) and new, empty folders take their place. Nothing
+    /// in a <c>forget-…</c> folder is ever read or sent; <see cref="Purge"/> deletes them later, off the caller's thread.
+    /// <para>If a folder cannot be renamed (another program holds a file in it), the queue is held: nothing from it
+    /// is given out to be sent and nothing new is taken, until <see cref="Purge"/> has emptied it. Nothing kept for
+    /// one account can go to another, also when a file cannot be deleted.</para>
+    /// </summary>
+    /// <returns>True when everything was put aside; false when the queue is now held.</returns>
+    public bool Forget() {
+        bool clean;
+        lock (gate) {
+            clean = MoveAside(itemsDirectory) & MoveAside(blobsDirectory) & MoveAside(SetAsideDirectory);
+            held = !clean;
+        }
+        foreach (var (queue, _) in destinations) {
+            MoveAside(DirectoryOf(queue));
+            MoveAside(queue.SetAsideDirectory);
+            // Its list in memory goes too, so a copy whose folder could not be renamed is still never sent.
+            queue.Clear();
+        }
+        return clean;
+    }
+
+    /// <summary>The queue is held after a change of account: a folder could not be put aside yet (<see cref="Forget"/>).</summary>
+    public bool Held {
+        get {
+            lock (gate) {
+                return held;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Deletes what <see cref="Forget"/> put aside and, while the queue is held, what is still in its folders; the
+    /// hold ends when they are empty. May take long with thousands of files: call it off NINA's own thread.
+    /// </summary>
+    /// <returns>Files that could not be deleted yet; 0 when all are gone (and the queue is no longer held).</returns>
+    public int Purge() {
+        var left = 0;
+        foreach (var aside in Directory.EnumerateDirectories(rootDirectory, AsidePrefix + "*").ToList()) {
+            try {
+                Directory.Delete(aside, recursive: true);
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                left += Directory.Exists(aside) ? Math.Max(1, Directory.EnumerateFiles(aside, "*", SearchOption.AllDirectories).Count()) : 0;
+            }
+        }
+        lock (gate) {
+            if (held) {
+                var inPlace = 0;
+                foreach (var directory in new[] { itemsDirectory, blobsDirectory, SetAsideDirectory }.Where(Directory.Exists)) {
+                    foreach (var file in Directory.EnumerateFiles(directory).ToList()) {
+                        TryDelete(file);
+                        inPlace += File.Exists(file) ? 1 : 0;
+                    }
+                }
+                held = inPlace > 0;
+                left += inPlace;
+            }
+        }
+        foreach (var (queue, _) in destinations) {
+            var directory = DirectoryOf(queue);
+            foreach (var stale in new[] { directory, queue.SetAsideDirectory }.Where(Directory.Exists)) {
+                // Files here that the queue no longer lists are leftovers of a folder that could not be renamed.
+                foreach (var file in Directory.EnumerateFiles(stale).ToList()) {
+                    if (stale == directory && queue.Contains(IdOf(file))) {
+                        continue;
+                    }
+                    TryDelete(file);
+                    left += File.Exists(file) ? 1 : 0;
+                }
+            }
+        }
+        return left;
+    }
+
+    private const string AsidePrefix = "forget-";
+
+    private static string DirectoryOf(DestinationQueue queue) => queue.SetAsideDirectory[..^"-set-aside".Length];
+
+    /// <summary>{order}-{kind}-{id}.json of a destination's copy.</summary>
+    private static string IdOf(string path) => Path.GetFileNameWithoutExtension(path).Split('-', 3) is { Length: 3 } parts ? parts[2] : string.Empty;
+
+    /// <summary>One folder renamed aside and made anew, empty. False when it could not be renamed.</summary>
+    private bool MoveAside(string directory) {
+        try {
+            if (!Directory.Exists(directory)) {
+                return true;
+            }
+            if (Directory.EnumerateFileSystemEntries(directory).Any()) {
+                Directory.Move(directory, Path.Combine(rootDirectory, AsidePrefix + Guid.NewGuid().ToString("N")));
+            }
+            Directory.CreateDirectory(directory);
+            return true;
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Takes back one item just added, with its picture and its copies for other destinations: the account changed
+    /// between the check and the add (<see cref="Sync.SyncEngine.Enqueue"/>).
+    /// </summary>
+    public void Discard(string itemId) {
+        var suffix = "-" + SafeId(itemId) + ItemExtension;
+        lock (gate) {
+            foreach (var path in Directory.EnumerateFiles(itemsDirectory, "*" + suffix).ToList()) {
+                TryDelete(path);
+            }
+            TryDelete(BlobPath(itemId));
+        }
+        foreach (var (queue, _) in destinations) {
+            queue.Complete(itemId);
         }
     }
 

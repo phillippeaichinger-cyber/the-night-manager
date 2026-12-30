@@ -45,12 +45,32 @@ namespace NightManager.Plugin.Runtime {
             if (commands is not null) commands.PlanRefusal = command => PlanGate.RefusalForLocal(command, planFeatures);
         }
 
+        /// <summary>
+        /// The account changed: limits for a sub are set in the old account's app, so they go. The grading choices made
+        /// in NINA's options stay.
+        /// </summary>
+        private void ForgetGradingLimits() {
+            try {
+                if (Settings is { GradingLimits.IsEmpty: false }) {
+                    Settings = Settings with { GradingLimits = new() };
+                    Settings.Save(SettingsPath);
+                }
+            } catch (Exception ex) {
+                NinaLog.Instance.Warning($"Could not remove the old account's limits from the settings file: {ex.Message}");
+            }
+            lock (analysisGate) {
+                if (grader is not null) grader.Limits = Settings.GradingLimits;
+            }
+        }
+
         /// <summary>Every ingest answer: the plan flags (saved when they change), and how far the PC's clock is from the server's.</summary>
         private void NoteServerAnswer(IngestResponse answer) {
             var now = DateTimeOffset.UtcNow;
             serverOkAt = now;
             if (answer.ServerTime is { } server) clockOffset = now - server;
             if (answer.Features is not { } flags) return;
+            // The account changed (here or in another NINA) and this instance hasn't followed yet: these are the old account's.
+            if (account?.RigIsBehind(dataDirectory) == true) return;
             var before = planFeatures;
             var after = before.With(flags, now);
             planFeatures = after;

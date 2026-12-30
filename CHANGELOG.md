@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.5.8 / 2.6.1 (30 Dec 2026)
+
+- **Unpairing forgets the old account.** Pressing *Unpair*, pairing with another account, or pasting a key now deletes everything that was waiting to be sent (frames, previews, events, command results, recordings) and tonight's session, the night log, the recorder's memory and the stored best subs, for every NINA profile on the PC. What the old account's subscription includes and the limits for a sub set in its app go too, and a drive warning still open is given again to the new account. Before, what was waiting went to whichever account was paired next. Your images, NINA's own files and Target Scheduler's data are never touched, and measurements of your equipment (focus, sky, guiding) are kept on the PC: advice sent to the next account uses them. The Startup helper (off by default) keeps its last startup plan until the server next answers.
+- **Nothing is queued while the PC is not paired.** What the PC keeps for itself meanwhile (tonight's session, the recorder, the best sub) is deleted at the next pairing. Before, events and frames were kept on disk and sent after pairing. Target Scheduler's history is still sent once after the first pairing, and when you ask for it in the app, whenever its subs were taken.
+- **A remote action of the old account ends with it.** Commands that arrive or wait while the account changes are not run, and the answer to one that was already running is not sent to the next account.
+- **Live data stops at once on Unpair**, and starts again only for the new pairing. The home Wi-Fi link gets a new key and certificate when the account changes, so phones of the old account can no longer connect.
+- **Pairing again with the same account** without pressing *Unpair* first (after a reinstall, say) keeps what was waiting, as before. After *Unpair* it is gone, also for the same account.
+- **NINA's list of installed plugins has the full description.** The plugin's own file now carries the same text as the plugin list, word for word; it was empty before.
+- **The description and README name the features that are part of Pro.** Nothing changes in what is free; everything is open during the beta.
+
 ## 2.5.7 / 2.6.0 (29 Dec 2026)
 
 - **Two version lines.** The NINA 3.2 build is 2.5.7 and stays on 2.5.x. The NINA 3.3 build is 2.6.0, on its own 2.6.x line, and needs NINA 3.3.0.1060 or later. Both are the same source, built from one tag.

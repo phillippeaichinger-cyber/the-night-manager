@@ -31,6 +31,9 @@ namespace NightManager.Plugin.Runtime {
 
         /// <summary>Reads Target Scheduler's records and queues them for upload. Returns what was found, in words.</summary>
         public Task<string> ImportHistoryAsync() {
+            if (!IsPaired) {
+                return Task.FromResult("This PC isn't paired, so no history was sent.");
+            }
             if (!File.Exists(TargetSchedulerBridge.DatabasePath)) {
                 return Task.FromResult("Target Scheduler isn't installed on this PC: there's no history to send.");
             }

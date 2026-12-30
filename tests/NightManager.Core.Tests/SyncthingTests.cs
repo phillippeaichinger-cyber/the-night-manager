@@ -331,6 +331,25 @@ public class StorageWatchTests {
     }
 
     [Test]
+    public void After_a_change_of_account_a_drive_still_low_is_warned_about_again() {
+        var watch = new StorageWatch { SessionId = "old" };
+        var now = DateTimeOffset.UtcNow;
+        var system = new DriveSpace { Name = "C:", System = true, FreeBytes = 10 * StorageWatch.Gb, TotalBytes = 500 * StorageWatch.Gb };
+        Assert.That(watch.Observe(Drive(45), now), Has.Count.EqualTo(1));
+        Assert.That(watch.ObserveSystem(system, now), Has.Count.EqualTo(1));
+        Assert.That(watch.Observe(Drive(44), now).Concat(watch.ObserveSystem(system, now)), Is.Empty);
+
+        watch.Forget();
+
+        Assert.That(watch.Observe(Drive(44), now).Single().IncidentPhase, Is.EqualTo("open"));
+        var again = watch.ObserveSystem(system, now).Single();
+        Assert.That(again.IncidentPhase, Is.EqualTo("open"));
+        Assert.That(again.SessionId, Is.Null, "the old account's night is not named");
+        watch.Forget();
+        Assert.That(watch.Observe(Drive(600), now), Is.Empty, "a drive with room again says nothing to the next account");
+    }
+
+    [Test]
     public void Tonights_rate_filling_the_drive_before_dawn_is_critical() {
         var watch = new StorageWatch();
         // 60 GB free, 20 GB saved in the first 2 h, 8 h of night left: needs ~80 GB more.

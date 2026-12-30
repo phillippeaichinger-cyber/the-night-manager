@@ -415,7 +415,8 @@ namespace NightManager.Plugin.Runtime {
                     Id = "local-" + Guid.NewGuid().ToString("N"), RigId = service.RigId, Type = type, IssuedAt = now, ExpiresAt = now.AddMinutes(2),
                     IssuedBy = "a phone on the home network", Args = args
                 };
-                var results = await service.commands.ProcessAsync([command], CancellationToken.None);
+                var epoch = service.sync?.AccountEpoch;
+                var results = await service.commands.ProcessAsync([command], CancellationToken.None, current: () => service.sync?.AccountEpoch == epoch);
                 var result = results.FirstOrDefault();
                 return result is null ? (false, "Not run.") : (result.Outcome == CommandOutcomes.Executed, result.Message ?? result.Outcome);
             }

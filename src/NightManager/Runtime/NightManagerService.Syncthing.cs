@@ -17,6 +17,8 @@ namespace NightManager.Plugin.Runtime {
         private static readonly TimeSpan StorageRefresh = TimeSpan.FromMinutes(1);
 
         private readonly StorageWatch storageWatch = new(SyncEngine.NewId);
+        /// <summary>1 after a change of account: the drive warnings start afresh at the next look (the watch is used by the tick only).</summary>
+        private int storageWarningsAfresh;
         private SyncthingMonitor syncthing;
         private SyncthingClient syncthingClient;
         private (string Url, string Key) syncthingClientFor;
@@ -188,6 +190,9 @@ namespace NightManager.Plugin.Runtime {
                 return;
             }
             storageCheckedAt = now;
+            if (Interlocked.Exchange(ref storageWarningsAfresh, 0) == 1) {
+                storageWatch.Forget();
+            }
             try {
                 var folder = profiles.ActiveProfile?.ImageFileSettings?.FilePath;
                 if (string.IsNullOrWhiteSpace(folder)) {

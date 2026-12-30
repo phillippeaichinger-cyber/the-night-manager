@@ -84,6 +84,8 @@ public sealed class SyncEngine {
     // Poison-batch guard: a batch the server fails on (500) is halved until one item is left; that item is set aside
     // only after a status-only probe proved the server healthy, so an outage never throws good items away.
     private int batchLimit;
+    /// <summary>Counts account changes (<see cref="ForgetAccount"/>): an answer from before one is not applied after it.</summary>
+    private int accountEpoch;
     private string? suspectId;
     private int suspectFailures;
     private bool probeDue;
@@ -185,12 +187,54 @@ public sealed class SyncEngine {
     /// </summary>
     public Func<bool>? Accepting { get; set; }
 
+    /// <summary>Changes with every change of account: work begun under one number is not the next account's.</summary>
+    public int AccountEpoch {
+        get {
+            lock (gate) {
+                return accountEpoch;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The <see cref="AccountEpoch"/> the answer being handed out belongs to. Read it inside
+    /// <see cref="CommandsReceived"/>, before anything is awaited.
+    /// </summary>
+    public int AnswerEpoch { get; private set; }
+
+    /// <summary>
+    /// The account is about to change: from now on nothing the old account's server still answers is applied.
+    /// <see cref="ForgetAccount"/> follows, once the files are deleted.
+    /// </summary>
+    public void BeginAccountChange() {
+        lock (gate) {
+            accountEpoch++;
+        }
+    }
+
     /// <summary>Persist an item for delivery. Safe to call from any thread. Dropped while <see cref="Accepting"/> says no.</summary>
-    public void Enqueue(IngestItem item, ReadOnlySpan<byte> thumbnail = default) {
-        if (Accepting?.Invoke() == false) {
+    public void Enqueue(IngestItem item, ReadOnlySpan<byte> thumbnail = default) => EnqueueFor(AccountEpoch, item, thumbnail);
+
+    /// <summary>As <see cref="Enqueue"/>, for work begun under <paramref name="epoch"/>: dropped when the account has changed since.</summary>
+    public void EnqueueFor(int epoch, IngestItem item, ReadOnlySpan<byte> thumbnail = default) {
+        if (Accepting?.Invoke() == false || epoch != AccountEpoch) {
+            return;
+        }
+        // Not paired: nothing is kept for an account this PC is not linked to (it would go to whichever comes next).
+        if (credentialProvider() is null) {
             return;
         }
         outbox.Enqueue(item, thumbnail);
+        bool accountChanged;
+        lock (gate) {
+            accountChanged = epoch != accountEpoch;
+        }
+        if (accountChanged) {
+            // The account changed between the check and the add: this item was the old account's, and the queue was
+            // emptied before it arrived. It is taken back, so it cannot go with the new key.
+            outbox.Discard(item.Id);
+            return;
+        }
         Wake();
     }
 
@@ -214,6 +258,62 @@ public sealed class SyncEngine {
             }
         }
     }
+
+    /// <summary>
+    /// The account changed (unpaired, or paired with another observatory): everything waiting is deleted, and what
+    /// the old account's server said is forgotten (its observatory id and name, hub address, link count, switches),
+    /// so the live lane and the hub link wait for the first check-in under the new key. An answer still on its way
+    /// from the old account is ignored when it arrives.
+    /// </summary>
+    /// <remarks>Quick, whatever the size of the queue: its folders are renamed aside, not emptied. Call
+    /// <see cref="PurgeForgotten"/> afterwards, off NINA's own thread, to delete them.</remarks>
+    /// <returns>True when the queue was put aside; false when it is held instead (a folder could not be renamed):
+    /// nothing from it is sent and nothing is queued until <see cref="PurgeForgotten"/> returns 0.</returns>
+    public bool ForgetAccount() {
+        SyncStatus updated;
+        bool clean;
+        // Asked before this object's lock is taken: callers hold the key's lock, and the key is never asked for
+        // while holding this one (one lock order everywhere).
+        var paired = credentialProvider() is not null;
+        lock (gate) {
+            accountEpoch++;
+            clean = outbox.Forget();
+            ObservatoryId = null;
+            LocalLinkEpoch = null;
+            Hub = Live.HubSwitch.Off;
+            CamerasAllowed = null;
+            DataOff = new HashSet<string>();
+            DataOffKnown = false;
+            Heartbeat = options.Heartbeat;
+            consecutiveFailures = 0;
+            retryAfter = null;
+            batchLimit = options.MaxItemsPerBatch;
+            suspectId = null;
+            suspectFailures = 0;
+            probeDue = false;
+            probeOk = false;
+            // The current state is sent again in full to whoever is paired next.
+            sentSnapshotVersion = -1;
+            lastSnapshotSent = DateTimeOffset.MinValue;
+            status = updated = new SyncStatus(paired ? SyncState.Connecting : SyncState.NotPaired, null, null, 0, null);
+        }
+        foreach (var id in watched.Keys.ToList()) {
+            if (watched.TryRemove(id, out var waiter)) {
+                waiter.TrySetResult(new ItemDelivery(false, "Not sent: this PC was unpaired or paired with another account."));
+            }
+        }
+        StatusChanged?.Invoke(this, updated);
+        return clean;
+    }
+
+    /// <summary>
+    /// Deletes what <see cref="ForgetAccount"/> put aside, and ends the hold on the queue once its folders are
+    /// empty. Returns the files that could not be deleted yet (0: all gone, the queue works again).
+    /// </summary>
+    public int PurgeForgotten() => outbox.Purge();
+
+    /// <summary>The queue is held after a change of account: old items could not be removed yet, so nothing is sent from it.</summary>
+    public bool QueueHeld => outbox.Held;
 
     /// <summary>Call after pairing or credential changes to retry immediately.</summary>
     public void CredentialsChanged() {
@@ -289,6 +389,13 @@ public sealed class SyncEngine {
 
     /// <summary>One send attempt. Public for tests and for "send now" actions.</summary>
     public async Task<FlushOutcome> FlushOnceAsync(CancellationToken token) {
+        // The account counter first, then the key: a key read after a change of account can never be paired with a
+        // counter from after it, so an answer is only ever applied to the account its request was counted under.
+        int epoch;
+        lock (gate) {
+            epoch = accountEpoch;
+        }
+
         var credential = credentialProvider();
 
         if (credential is null) {
@@ -340,12 +447,24 @@ public sealed class SyncEngine {
         lastFlush = now;
         var result = await transport.PostJsonAsync(ApiPaths.Ingest, NmJson.Serialize(batch), credential, token).ConfigureAwait(false);
 
+        lock (gate) {
+            if (epoch != accountEpoch) {
+                // The account changed while this was on its way: the answer is the old account's. Nothing of it is
+                // kept (its observatory id above all), and what was sent is already gone from the queue.
+                return FlushOutcome.NothingToSend;
+            }
+        }
+
         if (result.IsSuccess) {
             var response = TryParse(result.Body);
             await UploadThumbnailsAsync(entries, response, token).ConfigureAwait(false);
-            outbox.Complete(entries);
 
             lock (gate) {
+                if (epoch != accountEpoch) {
+                    // The account changed while the pictures went up: as above, nothing of the old answer is applied,
+                    // its commands above all.
+                    return FlushOutcome.NothingToSend;
+                }
                 if (probing) {
                     probeDue = false;
                     probeOk = true;
@@ -386,14 +505,16 @@ public sealed class SyncEngine {
                 }
             }
 
+            outbox.Complete(entries);
             SetStatus(SyncState.Online, response?.RigLocked == true ? RigLockedMessage : NoteClock(result.ClockCorrection), now, response?.ObservatoryName);
             Settle(entries, response?.RigLocked == true ? new ItemDelivery(false, RigLockedMessage) : new ItemDelivery(true, null));
 
             if (response is { Commands.Count: > 0 }) {
+                AnswerEpoch = epoch;
                 CommandsReceived?.Invoke(this, response.Commands);
             }
 
-            if (response is not null) {
+            if (response is not null && epoch == AccountEpoch) {
                 Answered?.Invoke(this, response);
             }
 
